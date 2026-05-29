@@ -1,0 +1,20 @@
+# docker/grafana/provisioning/datasources/prometheus.yml
+#
+# Grafana Provisioning — автоматическая настройка при старте.
+# Без этого файла каждый раз после docker-compose down -v
+# нужно вручную добавлять datasource через UI.
+#
+# Grafana читает этот файл при старте и создаёт/обновляет datasource.
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy          # Grafana сама ходит в Prometheus (не браузер)
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true
+    jsonData:
+      timeInterval: "15s"  # Минимальный интервал (= scrape_interval в prometheus.yml)
+      httpMethod: POST      # POST быстрее для больших запросов

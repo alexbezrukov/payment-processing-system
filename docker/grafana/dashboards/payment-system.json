@@ -1,0 +1,485 @@
+{
+  "uid": "payment-system-main",
+  "title": "Payment System — Exactly-Once",
+  "description": "Полный мониторинг платёжной системы: throughput, latency, exactly-once метрики, Kafka lag",
+  "tags": ["payments", "kafka", "exactly-once"],
+  "timezone": "browser",
+  "refresh": "5s",
+  "schemaVersion": 38,
+  "time": { "from": "now-30m", "to": "now" },
+
+  "templating": {
+    "list": [
+      {
+        "name": "instance",
+        "label": "Instance",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "query": "label_values(payments_created_total, instance)",
+        "refresh": 2,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+
+  "panels": [
+
+    {
+      "id": 1,
+      "title": "💳  Payments Created / sec",
+      "type": "stat",
+      "gridPos": { "x": 0, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "orientation": "auto",
+        "colorMode": "background",
+        "graphMode": "area",
+        "textMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "decimals": 2,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null },
+              { "color": "green", "value": 1 },
+              { "color": "yellow", "value": 100 }
+            ]
+          }
+        }
+      },
+      "targets": [{
+        "expr": "sum(rate(payments_created_total[1m]))",
+        "legendFormat": "req/s"
+      }]
+    },
+
+    {
+      "id": 2,
+      "title": "✅  Payments Completed / sec",
+      "type": "stat",
+      "gridPos": { "x": 4, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "colorMode": "background",
+        "graphMode": "area"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "decimals": 2,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null }
+            ]
+          }
+        }
+      },
+      "targets": [{
+        "expr": "sum(rate(payments_processed_total[1m]))",
+        "legendFormat": "completed/s"
+      }]
+    },
+
+    {
+      "id": 3,
+      "title": "❌  Payments Failed / sec",
+      "type": "stat",
+      "gridPos": { "x": 8, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "colorMode": "background",
+        "graphMode": "area"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "decimals": 2,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.1 },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        }
+      },
+      "targets": [{
+        "expr": "sum(rate(payments_failed_total[1m]))",
+        "legendFormat": "failed/s"
+      }]
+    },
+
+    {
+      "id": 4,
+      "title": "🛡  Duplicates Blocked / sec",
+      "description": "Количество заблокированных дубликатов — exactly-once в действии. Норма: ненулевое при нагрузке.",
+      "type": "stat",
+      "gridPos": { "x": 12, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "colorMode": "background",
+        "graphMode": "area"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "decimals": 2,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null }
+            ]
+          }
+        }
+      },
+      "targets": [{
+        "expr": "sum(rate(payments_duplicates_blocked_total[1m]))",
+        "legendFormat": "blocked/s"
+      }]
+    },
+
+    {
+      "id": 5,
+      "title": "⏱  Kafka Consumer Lag",
+      "description": "Отставание consumer от последнего сообщения. Алерт если > 1000.",
+      "type": "stat",
+      "gridPos": { "x": 16, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "colorMode": "background",
+        "graphMode": "area"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 100 },
+              { "color": "red", "value": 1000 }
+            ]
+          }
+        }
+      },
+      "targets": [{
+        "expr": "sum(kafka_consumer_lag)",
+        "legendFormat": "lag"
+      }]
+    },
+
+    {
+      "id": 6,
+      "title": "🔄  Pending Payments",
+      "description": "Текущее количество платежей в статусе pending. Должно стремиться к 0.",
+      "type": "stat",
+      "gridPos": { "x": 20, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "colorMode": "background",
+        "graphMode": "area"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 50 },
+              { "color": "red", "value": 500 }
+            ]
+          }
+        }
+      },
+      "targets": [{
+        "expr": "payments_pending_count",
+        "legendFormat": "pending"
+      }]
+    },
+
+    {
+      "id": 10,
+      "title": "📈  Payment Throughput",
+      "description": "created = поступило, completed = обработано, failed = отклонено",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "tooltip": { "mode": "multi", "sort": "desc" },
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"] }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "spanNulls": false
+          }
+        },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "failed/s" },
+            "properties": [{ "id": "color", "value": { "fixedColor": "red", "mode": "fixed" } }] },
+          { "matcher": { "id": "byName", "options": "completed/s" },
+            "properties": [{ "id": "color", "value": { "fixedColor": "green", "mode": "fixed" } }] },
+          { "matcher": { "id": "byName", "options": "created/s" },
+            "properties": [{ "id": "color", "value": { "fixedColor": "blue", "mode": "fixed" } }] }
+        ]
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(payments_created_total[1m]))",
+          "legendFormat": "created/s"
+        },
+        {
+          "expr": "sum(rate(payments_processed_total[1m]))",
+          "legendFormat": "completed/s"
+        },
+        {
+          "expr": "sum(rate(payments_failed_total[1m]))",
+          "legendFormat": "failed/s"
+        }
+      ]
+    },
+
+    {
+      "id": 11,
+      "title": "⏱  Processing Latency (p50 / p95 / p99)",
+      "description": "End-to-end latency от получения HTTP запроса до записи в БД. p99 должен быть < 500ms.",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "tooltip": { "mode": "multi", "sort": "desc" },
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"] }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": { "lineWidth": 2, "fillOpacity": 5 }
+        },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "p99" },
+            "properties": [{ "id": "color", "value": { "fixedColor": "red", "mode": "fixed" } }] },
+          { "matcher": { "id": "byName", "options": "p95" },
+            "properties": [{ "id": "color", "value": { "fixedColor": "orange", "mode": "fixed" } }] },
+          { "matcher": { "id": "byName", "options": "p50" },
+            "properties": [{ "id": "color", "value": { "fixedColor": "green", "mode": "fixed" } }] }
+        ]
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(payment_processing_duration_seconds_bucket[1m])) by (le))",
+          "legendFormat": "p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(payment_processing_duration_seconds_bucket[1m])) by (le))",
+          "legendFormat": "p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(payment_processing_duration_seconds_bucket[1m])) by (le))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+
+    {
+      "id": 20,
+      "title": "🔁  Kafka Consumer Lag по партициям",
+      "description": "Lag каждой партиции. Равномерный lag = равномерная нагрузка. Большой lag одной партиции = проблема.",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "tooltip": { "mode": "multi" },
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"] }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "lineWidth": 2, "fillOpacity": 10 },
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 100 },
+              { "color": "red", "value": 1000 }
+            ]
+          }
+        }
+      },
+      "targets": [{
+        "expr": "kafka_consumer_lag",
+        "legendFormat": "partition {{partition}}"
+      }]
+    },
+
+    {
+      "id": 21,
+      "title": "🛡  Exactly-Once Health",
+      "description": "Отношение blocked duplicates к created: показывает насколько активно работает защита.",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "tooltip": { "mode": "multi" },
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"] }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": { "lineWidth": 2, "fillOpacity": 10 },
+          "min": 0,
+          "max": 1
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(payments_duplicates_blocked_total[5m])) / (sum(rate(payments_created_total[5m])) + sum(rate(payments_duplicates_blocked_total[5m])))",
+          "legendFormat": "duplicate rate"
+        },
+        {
+          "expr": "sum(rate(payments_failed_total[5m])) / sum(rate(payments_created_total[5m]))",
+          "legendFormat": "failure rate"
+        }
+      ]
+    },
+
+    {
+      "id": 30,
+      "title": "📊  Latency Heatmap",
+      "description": "Тепловая карта распределения latency. Тёмные строки = редкие значения. Идеал: полоса на 10-50ms.",
+      "type": "heatmap",
+      "gridPos": { "x": 0, "y": 19, "w": 24, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "calculate": false,
+        "cellGap": 1,
+        "color": {
+          "exponent": 0.5,
+          "fill": "dark-orange",
+          "mode": "scheme",
+          "scale": "exponential",
+          "scheme": "Oranges",
+          "steps": 64
+        },
+        "exemplars": { "color": "rgba(255,0,255,0.7)" },
+        "filterValues": { "le": 1e-9 },
+        "legend": { "show": true },
+        "rowsFrame": { "layout": "auto" },
+        "tooltip": { "show": true, "yHistogram": false },
+        "yAxis": { "axisPlacement": "left", "unit": "s" }
+      },
+      "fieldConfig": {
+        "defaults": { "custom": { "scaleDistribution": { "log": 2, "type": "log" } } }
+      },
+      "targets": [{
+        "expr": "sum(rate(payment_processing_duration_seconds_bucket[1m])) by (le)",
+        "legendFormat": "{{le}}",
+        "format": "heatmap"
+      }]
+    },
+
+    {
+      "id": 40,
+      "title": "💰  Payment Volume по валютам",
+      "description": "Суммарный объём платежей (в центах) разбитый по валютам.",
+      "type": "piechart",
+      "gridPos": { "x": 0, "y": 27, "w": 8, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "right" },
+        "pieType": "donut",
+        "tooltip": { "mode": "single" }
+      },
+      "targets": [{
+        "expr": "sum by (currency) (payments_created_total)",
+        "legendFormat": "{{currency}}"
+      }]
+    },
+
+    {
+      "id": 41,
+      "title": "📉  Error Rate по типам",
+      "description": "Разбивка ошибок: gateway failures, validation errors, kafka errors.",
+      "type": "piechart",
+      "gridPos": { "x": 8, "y": 27, "w": 8, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "right" },
+        "pieType": "pie"
+      },
+      "targets": [{
+        "expr": "sum by (reason) (payments_failed_total)",
+        "legendFormat": "{{reason}}"
+      }]
+    },
+
+    {
+      "id": 42,
+      "title": "📋  Статистика за период",
+      "type": "table",
+      "gridPos": { "x": 16, "y": 27, "w": 8, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "sortBy": [{ "displayName": "Value", "desc": true }]
+      },
+      "fieldConfig": {
+        "defaults": { "custom": { "align": "auto" } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "Value" },
+            "properties": [{ "id": "unit", "value": "short" }] }
+        ]
+      },
+      "transformations": [
+        { "id": "merge", "options": {} },
+        { "id": "organize", "options": {
+          "renameByName": {
+            "Value #A": "Created",
+            "Value #B": "Completed",
+            "Value #C": "Failed"
+          }
+        }}
+      ],
+      "targets": [
+        { "expr": "sum(payments_created_total)", "legendFormat": "Created", "instant": true },
+        { "expr": "sum(payments_processed_total)", "legendFormat": "Completed", "instant": true },
+        { "expr": "sum(payments_failed_total)", "legendFormat": "Failed", "instant": true },
+        { "expr": "sum(payments_duplicates_blocked_total)", "legendFormat": "Duplicates Blocked", "instant": true }
+      ]
+    }
+
+  ],
+
+  "annotations": {
+    "list": [{
+      "name": "Deployments",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "enable": true,
+      "hide": false,
+      "iconColor": "rgba(0, 211, 255, 1)",
+      "type": "dashboard"
+    }]
+  }
+}

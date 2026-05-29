@@ -1,0 +1,314 @@
+# Полная инфраструктура для локальной разработки и тестирования.
+# Включает:
+#   - Kafka кластер (3 брокера для репликации)
+#   - Zookeeper (для Kafka metadata)
+#   - PostgreSQL с настройками для exactly-once
+#   - Kafka UI для наблюдения за топиками и сообщениями
+#   - Prometheus + Grafana для мониторинга
+
+# NETWORKS
+networks:
+  payment-net:
+    driver: bridge
+
+# VOLUMES
+volumes:
+  postgres-data:
+  kafka1-data:
+  kafka2-data:
+  kafka3-data:
+  prometheus-data:
+  grafana-data:
+
+services:
+  # ZOOKEEPER
+  # Kafka использует Zookeeper для хранения метаданных кластера:
+  # - информация о брокерах
+  # - конфигурация топиков
+  # - текущий controller (главный брокер)
+  # - ACL (права доступа)
+  #
+  # В Kafka 3.x+ появился KRaft режим (без Zookeeper).
+  # Для обучения используем классический режим с Zookeeper.
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    hostname: zookeeper
+    container_name: zookeeper
+    networks:
+      - payment-net
+    ports:
+      - "2181:2181"
+    environment:
+      # Уникальный ID в Zookeeper кластере
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      # Heartbeat interval = 2000ms * 2 = 4000ms
+      ZOOKEEPER_INIT_LIMIT: 5
+      ZOOKEEPER_SYNC_LIMIT: 2
+    healthcheck:
+      test: echo stat | nc localhost 2181
+      interval: 10s
+      timeout: 10s
+      retries: 5
+
+  # KAFKA BROKER 1
+  #
+  # ВАЖНЫЕ НАСТРОЙКИ ДЛЯ EXACTLY-ONCE:
+  #
+  # KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  #   Каждый топик по умолчанию реплицируется на 3 брокера.
+  #   Leader partition: обрабатывает все reads/writes.
+  #   Follower partitions: реплицируют с leader.
+  #   Если leader упал - один из followers становится новым leader.
+  #
+  # KAFKA_MIN_INSYNC_REPLICAS: 2
+  #   Минимум реплик которые должны подтвердить запись при acks=all.
+  #   С RF=3 и min.insync.replicas=2: выживаем при падении 1 брокера.
+  #   Формула: выживаем при падении (RF - min.insync.replicas) брокеров.
+  #
+  # KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  #   Репликация __transaction_state топика - критично для транзакций.
+  #
+  # KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  #   min.insync.replicas для __transaction_state.
+  kafka1:
+    image: confluentinc/cp-kafka:7.5.0
+    hostname: kafka1
+    container_name: kafka1
+    networks:
+      - payment-net
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092" # External (для приложений вне docker)
+      - "29092:29092" # Internal (для приложений внутри docker)
+    volumes:
+      - kafka1-data:/var/lib/kafka/data
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper:2181"
+
+      # Listeners: как брокер слушает соединения
+      # PLAINTEXT - без SSL (для разработки)
+      # В production используй SSL/SASL
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka1:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+
+      # Репликация
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+      KAFKA_NUM_PARTITIONS: 3 # 3 partition для параллельной обработки
+      KAFKA_MIN_INSYNC_REPLICAS: 2 # Минимум 2 реплики для acks=all
+
+      # Транзакции - ОБЯЗАТЕЛЬНО для transactional producer
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+      KAFKA_TRANSACTION_MAX_TIMEOUT_MS: 900000 # 15 минут максимум
+
+      # Retention - сколько хранить сообщения
+      # В production: 7 дней - позволяет replay при сбоях
+      KAFKA_LOG_RETENTION_HOURS: 168 # 7 дней
+      KAFKA_LOG_SEGMENT_BYTES: 1073741824 # 1GB segment
+      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: 300000
+
+      # Producer настройки по умолчанию для новых топиков
+      # Overriding для exactly-once
+      KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+      # unclean.leader.election = false: запрещает out-of-sync replica стать leader.
+      # Это предотвращает потерю данных при падении лидера.
+      # Trade-off: partition может быть временно недоступна пока не найдётся in-sync leader.
+
+      # Автосоздание топиков - ВЫКЛЮЧИТЬ в production!
+      # В production создавай топики явно через kafka-topics.sh или Terraform.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true" # true для удобства разработки
+
+      # JVM heap - для разработки достаточно 512MB
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+    healthcheck:
+      test: kafka-broker-api-versions --bootstrap-server localhost:9092
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  kafka2:
+    image: confluentinc/cp-kafka:7.5.0
+    hostname: kafka2
+    container_name: kafka2
+    networks:
+      - payment-net
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9093:9093"
+      - "29093:29093"
+    volumes:
+      - kafka2-data:/var/lib/kafka/data
+    environment:
+      KAFKA_BROKER_ID: 2
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper:2181"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka2:29093,PLAINTEXT_HOST://localhost:9093
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29093,PLAINTEXT_HOST://0.0.0.0:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_MIN_INSYNC_REPLICAS: 2
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+      KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+
+  kafka3:
+    image: confluentinc/cp-kafka:7.5.0
+    hostname: kafka3
+    container_name: kafka3
+    networks:
+      - payment-net
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9094:9094"
+      - "29094:29094"
+    volumes:
+      - kafka3-data:/var/lib/kafka/data
+    environment:
+      KAFKA_BROKER_ID: 3
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper:2181"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka3:29094,PLAINTEXT_HOST://localhost:9094
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29094,PLAINTEXT_HOST://0.0.0.0:9094
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_MIN_INSYNC_REPLICAS: 2
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+      KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+
+  # KAFKA UI
+  # Веб-интерфейс для наблюдения за Kafka:
+  # - топики и их сообщения
+  # - consumer groups и их offsets (lag!)
+  # - брокеры и их статус
+  # - создание топиков
+  # http://localhost:8090
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    networks:
+      - payment-net
+    depends_on:
+      - kafka1
+      - kafka2
+      - kafka3
+    ports:
+      - "8090:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local-cluster
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka1:29092,kafka2:29093,kafka3:29094
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+
+  # POSTGRESQL
+  #
+  # Настройки для exactly-once и production производительности.
+  # В реальной системе используй managed PostgreSQL (RDS, Cloud SQL, etc.)
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    networks:
+      - payment-net
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Автоматически применяем начальную схему при первом запуске
+      - ../migrations/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_initial_schema.sql
+    environment:
+      POSTGRES_USER: payments
+      POSTGRES_PASSWORD: payments
+      POSTGRES_DB: payments
+    command:
+      # PostgreSQL настройки для production-like среды
+      - "postgres"
+      # Размер shared buffers = 25% RAM. Основной кеш PostgreSQL.
+      - "-c"
+      - "shared_buffers=256MB"
+      # work_mem для операций сортировки и хэша
+      - "-c"
+      - "work_mem=64MB"
+      # WAL level для logical replication (нужен для Debezium/Outbox CDC)
+      - "-c"
+      - "wal_level=logical"
+      # Синхронный коммит - ВСЕГДА on для финансовых данных!
+      # Ждём записи WAL на диск перед ACK клиенту.
+      - "-c"
+      - "synchronous_commit=on"
+      # Логирование медленных запросов (> 100ms)
+      - "-c"
+      - "log_min_duration_statement=100"
+      # Включаем pg_stat_statements для мониторинга запросов
+      - "-c"
+      - "shared_preload_libraries=pg_stat_statements"
+      # Для SSD: random_page_cost = 1.1 (vs 4.0 для HDD)
+      # Позволяет планировщику чаще использовать Index Scan
+      - "-c"
+      - "random_page_cost=1.1"
+      # Максимальное количество соединений
+      - "-c"
+      - "max_connections=200"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payments"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # PROMETHEUS
+  # Сбор метрик из всех сервисов.
+  # http://localhost:9090
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    networks:
+      - payment-net
+    ports:
+      - "9090:9090"
+    volumes:
+      - prometheus-data:/prometheus
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=30d"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # GRAFANA
+  # Визуализация метрик из Prometheus.
+  # http://localhost:3000 (admin/admin)
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    networks:
+      - payment-net
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      # Provisioning — datasource и дашборды подключаются автоматически при старте.
+      # Не нужно ничего настраивать вручную после docker compose up.
+      - ./grafana/provisioning:/etc/grafana/provisioning
+      - ./grafana/dashboards:/var/lib/grafana/dashboards
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_SECURITY_ADMIN_USER: admin
+      # Отключаем логин экран для локальной разработки (опционально)
+      # GF_AUTH_ANONYMOUS_ENABLED: "true"
+      # GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/payment-system.json
+    depends_on:
+      - prometheus

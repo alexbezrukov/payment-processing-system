@@ -1,0 +1,149 @@
+{
+  "uid": "kafka-health",
+  "title": "Kafka — Cluster Health",
+  "description": "Здоровье Kafka кластера: lag, throughput брокеров, partition баланс",
+  "tags": ["kafka", "infrastructure"],
+  "timezone": "browser",
+  "refresh": "10s",
+  "schemaVersion": 38,
+  "time": { "from": "now-1h", "to": "now" },
+
+  "panels": [
+
+    {
+      "id": 1,
+      "title": "Consumer Lag — Total",
+      "type": "stat",
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": { "colorMode": "background", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null },
+            { "color": "yellow", "value": 100 },
+            { "color": "red", "value": 1000 }
+          ]}
+        }
+      },
+      "targets": [{ "expr": "sum(kafka_consumer_lag)", "legendFormat": "total lag" }]
+    },
+
+    {
+      "id": 2,
+      "title": "Messages Produced / sec",
+      "type": "stat",
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": { "colorMode": "background", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "fieldConfig": { "defaults": { "unit": "reqps", "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] } } },
+      "targets": [{ "expr": "sum(rate(payments_created_total[1m]))", "legendFormat": "msg/s" }]
+    },
+
+    {
+      "id": 3,
+      "title": "Messages Consumed / sec",
+      "type": "stat",
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": { "colorMode": "background", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "fieldConfig": { "defaults": { "unit": "reqps", "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] } } },
+      "targets": [{ "expr": "sum(rate(payments_processed_total[1m]))", "legendFormat": "msg/s" }]
+    },
+
+    {
+      "id": 4,
+      "title": "Lag Growing?",
+      "description": "> 0 = lag увеличивается (produce > consume). = 0 = успевает. < 0 = догоняет.",
+      "type": "stat",
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": { "colorMode": "background", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "decimals": 2,
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null },
+            { "color": "red", "value": 0.1 }
+          ]}
+        }
+      },
+      "targets": [{
+        "expr": "sum(rate(payments_created_total[1m])) - sum(rate(payments_processed_total[1m]))",
+        "legendFormat": "produce - consume"
+      }]
+    },
+
+    {
+      "id": 10,
+      "title": "Consumer Lag по партициям (Timeline)",
+      "description": "Если одна партиция сильно отстаёт — проблема с конкретным consumer instance.",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 4, "w": 24, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "tooltip": { "mode": "multi", "sort": "desc" },
+        "legend": { "displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "max"] }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "lineWidth": 2, "fillOpacity": 20 },
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null },
+            { "color": "yellow", "value": 100 },
+            { "color": "red", "value": 1000 }
+          ]}
+        }
+      },
+      "targets": [{
+        "expr": "kafka_consumer_lag",
+        "legendFormat": "partition-{{partition}}"
+      }]
+    },
+
+    {
+      "id": 20,
+      "title": "Produce vs Consume Rate",
+      "description": "Линии должны идти параллельно. Расхождение = lag растёт.",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": {
+        "tooltip": { "mode": "multi" },
+        "legend": { "displayMode": "list", "placement": "bottom" }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "reqps", "custom": { "lineWidth": 2 } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "produce" }, "properties": [{ "id": "color", "value": { "fixedColor": "blue", "mode": "fixed" } }] },
+          { "matcher": { "id": "byName", "options": "consume" }, "properties": [{ "id": "color", "value": { "fixedColor": "green", "mode": "fixed" } }] }
+        ]
+      },
+      "targets": [
+        { "expr": "sum(rate(payments_created_total[1m]))", "legendFormat": "produce" },
+        { "expr": "sum(rate(payments_processed_total[1m]))", "legendFormat": "consume" }
+      ]
+    },
+
+    {
+      "id": 21,
+      "title": "Offset Commits",
+      "description": "Количество Kafka offset commits. Должны коррелировать с consume rate.",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "options": { "tooltip": { "mode": "multi" }, "legend": { "displayMode": "list", "placement": "bottom" } },
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "lineWidth": 1, "fillOpacity": 10 } } },
+      "targets": [{
+        "expr": "sum(rate(payments_processed_total[1m]))",
+        "legendFormat": "offset commits/s (approx)"
+      }]
+    }
+  ]
+}

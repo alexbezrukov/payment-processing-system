@@ -1,0 +1,53 @@
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Go build artifacts
+bin/
+dist/
+build/
+
+# Go workspace
+go.work
+go.work.sum
+
+go.sum
+
+# Dependency directories
+vendor/
+
+# Coverage reports
+coverage.out
+*.coverprofile
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Environment variables
+.env
+.env.*
+
+# Logs
+*.log
+
+# Temporary files
+tmp/
+temp/
+
+# Generated files
+*.generated.go
+
+# JetBrains
+*.iml

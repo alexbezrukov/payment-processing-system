@@ -1,0 +1,44 @@
+module payment-system
+
+go 1.22
+
+require (
+	// Kafka client — confluent (CGO, нужен librdkafka)
+	github.com/confluentinc/confluent-kafka-go/v2 v2.3.0
+
+	// UUID generation
+	github.com/google/uuid v1.6.0
+
+	// sqlx — расширение database/sql с удобным API
+	github.com/jmoiron/sqlx v1.3.5
+
+	// PostgreSQL driver
+	github.com/lib/pq v1.10.9
+
+	// Prometheus client
+	github.com/prometheus/client_golang v1.19.0
+
+	// OpenTelemetry — трейсинг
+	go.opentelemetry.io/otel v1.24.0
+	go.opentelemetry.io/otel/exporters/prometheus v0.46.0
+	go.opentelemetry.io/otel/metric v1.24.0
+	go.opentelemetry.io/otel/sdk v1.24.0
+	go.opentelemetry.io/otel/sdk/metric v1.24.0
+	go.opentelemetry.io/otel/trace v1.24.0
+
+	// Structured logging
+	go.uber.org/zap v1.27.0
+)
+
+require (
+	github.com/beorn7/perks v1.0.1 // indirect
+	github.com/cespare/xxhash/v2 v2.2.0 // indirect
+	github.com/go-logr/logr v1.4.1 // indirect
+	github.com/go-logr/stdr v1.2.2 // indirect
+	github.com/prometheus/client_model v0.6.0 // indirect
+	github.com/prometheus/common v0.50.0 // indirect
+	github.com/prometheus/procfs v0.13.0 // indirect
+	go.uber.org/multierr v1.11.0 // indirect
+	golang.org/x/sys v0.18.0 // indirect
+	google.golang.org/protobuf v1.33.0 // indirect
+)

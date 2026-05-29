@@ -1,0 +1,19 @@
+# docker/grafana/provisioning/dashboards/dashboards.yml
+#
+# Говорит Grafana где искать JSON файлы дашбордов.
+# Grafana при старте сканирует папку /var/lib/grafana/dashboards
+# и загружает все *.json файлы.
+
+apiVersion: 1
+
+providers:
+  - name: payment-system
+    orgId: 1
+    folder: "Payment System"   # Папка в Grafana UI
+    folderUid: payment-system
+    type: file
+    disableDeletion: false      # Можно удалять через UI
+    updateIntervalSeconds: 30   # Проверять обновления каждые 30 сек
+    allowUiUpdates: true        # Разрешить редактирование в UI
+    options:
+      path: /var/lib/grafana/dashboards
