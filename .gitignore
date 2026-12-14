@@ -16,7 +16,6 @@ build/
 go.work
 go.work.sum
 
-go.sum
 
 # Dependency directories
 vendor/
@@ -38,6 +37,7 @@ Thumbs.db
 # Environment variables
 .env
 .env.*
+!.env.example
 
 # Logs
 *.log

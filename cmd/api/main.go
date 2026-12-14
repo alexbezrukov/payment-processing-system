@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -26,11 +27,10 @@ import (
 
 // APIServer содержит все зависимости сервиса.
 type APIServer struct {
-	repo     *postgres.Repository
-	producer *kafka.Producer
-	tel      *telemetry.Telemetry
-	logger   *zap.Logger
-	server   *http.Server
+	repo   *postgres.Repository
+	tel    *telemetry.Telemetry
+	logger *zap.Logger
+	server *http.Server
 }
 
 func main() {
@@ -67,6 +67,11 @@ func main() {
 	if err != nil {
 		logger.Fatal("failed to connect to postgres", zap.Error(err))
 	}
+	defer repo.DB().Close()
+	repo.DB().SetMaxOpenConns(cfg.Postgres.MaxOpenConns)
+	repo.DB().SetMaxIdleConns(cfg.Postgres.MaxIdleConns)
+	repo.DB().SetConnMaxLifetime(cfg.Postgres.ConnMaxLifetime)
+	repo.DB().SetConnMaxIdleTime(cfg.Postgres.ConnMaxIdleTime)
 
 	producer, err := kafka.NewProducer(kafka.ProducerConfig{
 		Brokers:           cfg.Kafka.Brokers,
@@ -90,14 +95,15 @@ func main() {
 			return producer.PublishPaymentEvent(ctx, event)
 		},
 		logger,
+		cfg.Postgres.OutboxPollInterval,
+		cfg.Postgres.OutboxBatchSize,
 	)
 
 	// HTTP SERVER
 	api := &APIServer{
-		repo:     repo,
-		producer: producer,
-		tel:      tel,
-		logger:   logger,
+		repo:   repo,
+		tel:    tel,
+		logger: logger,
 	}
 
 	mux := http.NewServeMux()
@@ -117,6 +123,9 @@ func main() {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	outboxDone := make(chan struct{})
+	shutdownDone := make(chan struct{})
 
 	go func() {
 		sigCh := make(chan os.Signal, 1)
@@ -128,6 +137,7 @@ func main() {
 
 	// Outbox publisher
 	go func() {
+		defer close(outboxDone)
 		if err := outboxPublisher.Run(ctx); err != nil {
 			logger.Error("outbox publisher stopped", zap.Error(err))
 		}
@@ -135,6 +145,7 @@ func main() {
 
 	// Shutdown сервера по сигналу
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
 		defer shutdownCancel()
@@ -151,57 +162,35 @@ func main() {
 	if err := api.server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Fatal("server failed", zap.Error(err))
 	}
+	<-shutdownDone
+	<-outboxDone
 	logger.Info("payment API stopped")
 }
 
 // HTTP HANDLERS
 
 func (a *APIServer) handleCreatePayment(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	start := time.Now()
-
-	ctx, span := otel.Tracer("payment-api").Start(ctx, "handleCreatePayment")
+	ctx, span := otel.Tracer("payment-api").Start(r.Context(), "handleCreatePayment")
 	defer span.End()
 
-	// Idempotency-Key
 	idempotencyKey := r.Header.Get("Idempotency-Key")
 	if idempotencyKey == "" {
 		a.writeError(w, http.StatusBadRequest, "Idempotency-Key header is required")
 		return
 	}
-	span.SetAttributes(attribute.String("idempotency.key", idempotencyKey))
 
-	// Проверяем кеш
-	existing, err := a.repo.GetIdempotencyRecord(ctx, idempotencyKey)
-	if err != nil {
-		a.logger.Error("failed to check idempotency key", zap.Error(err))
-		span.RecordError(err)
-		a.writeError(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-	if existing != nil {
-		// Счётчик заблокированных дубликатов - exactly-once в действии.
-		// Видно в Grafana: payments_duplicates_blocked_total
-		a.tel.Metrics.DuplicatesBlocked.Add(ctx, 1)
-		span.SetAttributes(attribute.Bool("duplicate", true))
-
-		a.logger.Info("returning cached idempotency response",
-			zap.String("key", idempotencyKey),
-			zap.String("payment_id", existing.PaymentID.String()),
-		)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Idempotent-Replayed", "true")
-		w.WriteHeader(http.StatusOK)
-		if existing.Response != nil {
-			_, _ = w.Write(existing.Response)
-		}
-		return
-	}
-
-	// Парсим и валидируем
+	// Validate BEFORE looking up a cached response: a key cannot silently
+	// turn a different amount or destination into an old successful request.
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
 	var req domain.CreatePaymentRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decoder.Decode(&req); err != nil {
 		a.writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		a.writeError(w, http.StatusBadRequest, "body must contain one JSON object")
 		return
 	}
 	req.IdempotencyKey = idempotencyKey
@@ -210,65 +199,66 @@ func (a *APIServer) handleCreatePayment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	span.SetAttributes(
-		attribute.Int64("payment.amount", int64(req.Amount)),
-		attribute.String("payment.currency", string(req.Currency)),
-	)
-
-	// Создаём платёж
 	payment := domain.NewPayment(req)
-	span.SetAttributes(attribute.String("payment.id", payment.ID.String()))
-
-	// InsertPaymentWithOutbox:
-	//   1. INSERT payment
-	//   2. INSERT outbox_event
-	// 	 одна PostgreSQL транзакция
-	// Outbox publisher опубликует event в Kafka асинхронно.
 	event := kafka.CreatePaymentEvent(payment, domain.EventPaymentCreated)
-	if err := a.repo.InsertPaymentWithOutbox(ctx, payment, event); err != nil {
-		if errors.Is(err, postgres.ErrDuplicateIdempotencyKey) {
-			a.tel.Metrics.DuplicatesBlocked.Add(ctx, 1)
-			a.writeError(w, http.StatusConflict, "payment with this idempotency key already exists")
-			return
-		}
-		a.logger.Error("failed to create payment",
-			zap.Error(err),
-			zap.String("payment_id", payment.ID.String()),
-		)
+	err := a.repo.InsertPaymentWithOutbox(ctx, payment, event)
+	if errors.Is(err, postgres.ErrDuplicateIdempotencyKey) {
+		a.replayPayment(w, r.WithContext(ctx), req)
+		return
+	}
+	if err != nil {
+		a.logger.Error("failed to create payment", zap.Error(err))
 		span.RecordError(err)
 		a.writeError(w, http.StatusInternalServerError, "failed to create payment")
 		return
 	}
 
-	// Метрики
-	// payments_created_total - счётчик в Prometheus/Grafana
 	a.tel.Metrics.PaymentsCreated.Add(ctx, 1)
-	// payment_processing_duration_seconds - histogram для p50/p95/p99
-	a.tel.Metrics.ProcessingDuration.Record(ctx, time.Since(start).Seconds())
-
-	// Ответ клиенту
-	response := PaymentResponse{
-		ID:             payment.ID,
-		IdempotencyKey: payment.IdempotencyKey,
-		Amount:         int64(payment.Amount),
-		Currency:       string(payment.Currency),
-		Status:         string(payment.Status),
-		CreatedAt:      payment.CreatedAt,
-	}
-	responseBytes, _ := json.Marshal(response)
-
-	// Кешируем ответ для будущих повторных запросов с тем же ключом
-	go func() {
-		cacheCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := a.repo.UpdateIdempotencyResponse(cacheCtx, idempotencyKey, payment.Status, responseBytes); err != nil {
-			a.logger.Warn("failed to cache idempotency response", zap.Error(err))
-		}
-	}()
-
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	_, _ = w.Write(responseBytes)
+	_ = json.NewEncoder(w).Encode(domain.NewPaymentResponse(payment))
+}
+
+// A conflicting INSERT waits for the winner's transaction. By the time we
+// reach this method, its payment, response and outbox event are all committed.
+func (a *APIServer) replayPayment(w http.ResponseWriter, r *http.Request, req domain.CreatePaymentRequest) {
+	ctx := r.Context()
+	payment, err := a.repo.GetPaymentByIdempotencyKey(ctx, req.IdempotencyKey)
+	if err != nil {
+		a.logger.Error("failed to load original payment", zap.Error(err))
+		a.writeError(w, http.StatusInternalServerError, "failed to load original payment")
+		return
+	}
+	if !payment.MatchesRequest(req) {
+		a.writeError(w, http.StatusConflict, "idempotency key was already used with a different request")
+		return
+	}
+
+	record, err := a.repo.GetIdempotencyRecord(ctx, req.IdempotencyKey)
+	if err != nil {
+		a.logger.Error("failed to load cached response", zap.Error(err))
+		a.writeError(w, http.StatusInternalServerError, "failed to load cached response")
+		return
+	}
+	// The cache can expire or be cleaned up. The permanent payment key
+	// still prevents a second payment; reconstruct the original pending response.
+	payment.Status = domain.StatusPending
+	payment.ProcessedAt = nil
+	payment.ErrorMessage = nil
+	response, err := json.Marshal(domain.NewPaymentResponse(*payment))
+	if err != nil {
+		a.writeError(w, http.StatusInternalServerError, "failed to encode response")
+		return
+	}
+	if record != nil && len(record.Response) > 0 {
+		response = record.Response
+	}
+
+	a.tel.Metrics.DuplicatesBlocked.Add(ctx, 1)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Idempotent-Replayed", "true")
+	w.WriteHeader(http.StatusCreated)
+	_, _ = w.Write(response)
 }
 
 func (a *APIServer) handleGetPayment(w http.ResponseWriter, r *http.Request) {
@@ -296,18 +286,7 @@ func (a *APIServer) handleGetPayment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := PaymentResponse{
-		ID:             payment.ID,
-		IdempotencyKey: payment.IdempotencyKey,
-		Amount:         int64(payment.Amount),
-		Currency:       string(payment.Currency),
-		Status:         string(payment.Status),
-		CreatedAt:      payment.CreatedAt,
-		ProcessedAt:    payment.ProcessedAt,
-	}
-	if payment.ErrorMessage != nil {
-		resp.ErrorMessage = *payment.ErrorMessage
-	}
+	resp := domain.NewPaymentResponse(*payment)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
@@ -319,17 +298,6 @@ func (a *APIServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 // RESPONSE TYPES
-
-type PaymentResponse struct {
-	ID             uuid.UUID  `json:"id"`
-	IdempotencyKey string     `json:"idempotency_key"`
-	Amount         int64      `json:"amount"`
-	Currency       string     `json:"currency"`
-	Status         string     `json:"status"`
-	ErrorMessage   string     `json:"error_message,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	ProcessedAt    *time.Time `json:"processed_at,omitempty"`
-}
 
 type ErrorResponse struct {
 	Error string `json:"error"`

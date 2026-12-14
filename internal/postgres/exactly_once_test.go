@@ -12,6 +12,7 @@ package postgres_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,7 +25,12 @@ import (
 	"payment-system/internal/postgres"
 )
 
-const testDSN = "postgres://payments:payments@localhost:5433/payments?sslmode=disable"
+var testDSN = func() string {
+	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
+		return dsn
+	}
+	return "postgres://payments:payments@localhost:5433/payments?sslmode=disable"
+}()
 
 // TestIdempotencyKey_PreventsDuplication - 100 параллельных запросов с одним ключом
 // должны создать ровно 1 запись в БД.
@@ -57,7 +63,10 @@ func TestIdempotencyKey_PreventsDuplication(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
-			if err := repo.CreatePaymentIdempotent(ctx, payment); err != nil {
+			if err := repo.InsertPaymentWithOutbox(ctx, payment, domain.PaymentEvent{
+				EventID: uuid.New(), EventType: domain.EventPaymentCreated,
+				EventTime: time.Now().UTC(), Version: 1, Payment: payment,
+			}); err != nil {
 				if err == postgres.ErrDuplicateIdempotencyKey {
 					atomic.AddInt64(&dupCount, 1)
 				} else {
@@ -111,7 +120,7 @@ func TestKafkaOffset_ExactlyOnce(t *testing.T) {
 		Source:         "card_test",
 		Destination:    "merchant_test",
 		Status:         domain.StatusPending,
-		KafkaTopic:     "payments-test",
+		KafkaTopic:     "payments-test-" + uuid.New().String(),
 		KafkaPartition: 0,
 		KafkaOffset:    999, // фиксированный offset для теста
 		CreatedAt:      time.Now().UTC(),
@@ -119,7 +128,19 @@ func TestKafkaOffset_ExactlyOnce(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	// Первая обработка
+	// The API creates the payment before the processor sees its event.
+	if err := repo.InsertPaymentWithOutbox(ctx, payment, domain.PaymentEvent{
+		EventID: uuid.New(), EventType: domain.EventPaymentCreated,
+		EventTime: time.Now().UTC(), Version: 1, Payment: payment,
+	}); err != nil {
+		t.Fatalf("create payment: %v", err)
+	}
+	if err := repo.UpdatePaymentStatus(ctx, payment.ID, domain.StatusPending, domain.StatusProcessing, nil); err != nil {
+		t.Fatalf("start payment: %v", err)
+	}
+	payment.Status = domain.StatusCompleted
+
+	// The FINAL result and offset commit together.
 	if err := repo.ProcessPaymentWithOffset(ctx, payment); err != nil {
 		t.Fatalf("first processing: %v", err)
 	}
@@ -146,7 +167,7 @@ func TestKafkaOffset_ExactlyOnce(t *testing.T) {
 	var storedOffset int64
 	if err := repo.DB().QueryRowContext(ctx,
 		"SELECT offset_value FROM processed_kafka_offsets WHERE topic=$1 AND partition=$2",
-		"payments-test", int32(0),
+		payment.KafkaTopic, payment.KafkaPartition,
 	).Scan(&storedOffset); err != nil {
 		t.Fatalf("offset not recorded in DB: %v", err)
 	}
@@ -226,7 +247,10 @@ func TestUpdatePaymentStatus_CAS(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	if err := repo.CreatePaymentIdempotent(ctx, payment); err != nil {
+	if err := repo.InsertPaymentWithOutbox(ctx, payment, domain.PaymentEvent{
+		EventID: uuid.New(), EventType: domain.EventPaymentCreated,
+		EventTime: time.Now().UTC(), Version: 1, Payment: payment,
+	}); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 
@@ -284,7 +308,10 @@ func BenchmarkIdempotencyCheck(b *testing.B) {
 			Source:         fmt.Sprintf("card_%d", i),
 			Destination:    "merchant",
 		})
-		_ = repo.CreatePaymentIdempotent(ctx, p)
+		_ = repo.InsertPaymentWithOutbox(ctx, p, domain.PaymentEvent{
+			EventID: uuid.New(), EventType: domain.EventPaymentCreated,
+			EventTime: time.Now().UTC(), Version: 1, Payment: p,
+		})
 	}
 
 	b.ResetTimer()

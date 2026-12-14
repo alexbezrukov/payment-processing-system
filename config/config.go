@@ -6,7 +6,7 @@
 //
 // Иерархия приоритетов:
 //   1. Environment variables (наивысший)
-//   2. .env файл (для локальной разработки)
+//   2. A .env file ONLY if sourced by the shell (the application does not load it).
 //   3. Значения по умолчанию (наименьший)
 //
 // В production: переменные из Kubernetes Secrets / AWS SSM Parameter Store.
@@ -64,11 +64,6 @@ type KafkaConfig struct {
 	// и обработает все исторические сообщения заново.
 	ConsumerGroupID string
 
-	// TransactionalID - для транзакционного producer в processor
-	// Должен быть уникальным для каждого экземпляра!
-	// Используй: "processor-{hostname}" или "processor-{pod_name}"
-	TransactionalID string
-
 	// Producer настройки
 	EnableIdempotence      bool
 	ProducerLingerMs       int
@@ -103,9 +98,6 @@ type TelemetryConfig struct {
 	ServiceName    string
 	ServiceVersion string
 	Environment    string
-	// OTLPEndpoint - адрес Jaeger/Tempo для экспорта трейсов
-	// Пусто = трейсы не экспортируются (только локально)
-	OTLPEndpoint string
 }
 
 // LoadAPIConfig загружает конфигурацию для Payment API.
@@ -145,17 +137,17 @@ func LoadAPIConfig() (*Config, error) {
 			ServiceName:    getEnv("SERVICE_NAME", "payment-api"),
 			ServiceVersion: getEnv("SERVICE_VERSION", "1.0.0"),
 			Environment:    getEnv("ENVIRONMENT", "development"),
-			OTLPEndpoint:   getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
 		},
 	}
 
+	if cfg.Postgres.OutboxPollInterval <= 0 || cfg.Postgres.OutboxBatchSize <= 0 {
+		return nil, fmt.Errorf("outbox poll interval and batch size must be positive")
+	}
 	return cfg, cfg.validate()
 }
 
 // LoadProcessorConfig загружает конфигурацию для Payment Processor.
 func LoadProcessorConfig() (*Config, error) {
-	hostname, _ := os.Hostname()
-
 	cfg := &Config{
 		Service: ServiceConfig{
 			Name:        getEnv("SERVICE_NAME", "payment-processor"),
@@ -170,10 +162,6 @@ func LoadProcessorConfig() (*Config, error) {
 			// Consumer Group ID - ВАЖНО: версионируй при breaking changes
 			// "payment-processor-v1"-> "payment-processor-v2" при смене логики
 			ConsumerGroupID: getEnv("KAFKA_CONSUMER_GROUP_ID", "payment-processor-v1"),
-
-			// TransactionalID уникален для каждого pod/instance
-			// В Kubernetes: используй $(POD_NAME) через downward API
-			TransactionalID: getEnv("KAFKA_TRANSACTIONAL_ID", "processor-"+hostname),
 
 			MaxPollIntervalMs: getInt("KAFKA_MAX_POLL_INTERVAL_MS", 300000),
 			SessionTimeoutMs:  getInt("KAFKA_SESSION_TIMEOUT_MS", 10000),
@@ -200,6 +188,9 @@ func LoadProcessorConfig() (*Config, error) {
 // Падаем быстро при старте если конфигурация неверна,
 // а не при первом использовании.
 func (c *Config) validate() error {
+	if c.Postgres.MaxOpenConns <= 0 || c.Postgres.MaxIdleConns < 0 || c.Postgres.MaxIdleConns > c.Postgres.MaxOpenConns {
+		return fmt.Errorf("invalid PostgreSQL connection pool limits")
+	}
 	if c.Postgres.DSN == "" {
 		return fmt.Errorf("DATABASE_URL is required")
 	}

@@ -155,7 +155,7 @@
 
     {
       "id": 5,
-      "title": "⏱  Kafka Consumer Lag",
+      "title": "⏱  Kafka Consumer Lag (external metric required)",
       "description": "Отставание consumer от последнего сообщения. Алерт если > 1000.",
       "type": "stat",
       "gridPos": { "x": 16, "y": 0, "w": 4, "h": 4 },
@@ -187,7 +187,7 @@
 
     {
       "id": 6,
-      "title": "🔄  Pending Payments",
+      "title": "🔄  Pending Payments (external metric required)",
       "description": "Текущее количество платежей в статусе pending. Должно стремиться к 0.",
       "type": "stat",
       "gridPos": { "x": 20, "y": 0, "w": 4, "h": 4 },
@@ -305,7 +305,7 @@
 
     {
       "id": 20,
-      "title": "🔁  Kafka Consumer Lag по партициям",
+      "title": "🔁  Kafka Consumer Lag по партициям (external metric required)",
       "description": "Lag каждой партиции. Равномерный lag = равномерная нагрузка. Большой lag одной партиции = проблема.",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 12, "w": 12, "h": 7 },
@@ -337,8 +337,8 @@
 
     {
       "id": 21,
-      "title": "🛡  Exactly-Once Health",
-      "description": "Отношение blocked duplicates к created: показывает насколько активно работает защита.",
+      "title": "🛡  HTTP retry / payment failure ratios",
+      "description": "Diagnostic ratios, not proof of exactly-once. Counters can miss results during crashes.",
       "type": "timeseries",
       "gridPos": { "x": 12, "y": 12, "w": 12, "h": 7 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -360,7 +360,7 @@
           "legendFormat": "duplicate rate"
         },
         {
-          "expr": "sum(rate(payments_failed_total[5m])) / sum(rate(payments_created_total[5m]))",
+          "expr": "sum(rate(payments_failed_total[5m])) / (sum(rate(payments_processed_total[5m])) + sum(rate(payments_failed_total[5m])))",
           "legendFormat": "failure rate"
         }
       ]
@@ -402,45 +402,10 @@
     },
 
     {
-      "id": 40,
-      "title": "💰  Payment Volume по валютам",
-      "description": "Суммарный объём платежей (в центах) разбитый по валютам.",
-      "type": "piechart",
-      "gridPos": { "x": 0, "y": 27, "w": 8, "h": 8 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "options": {
-        "legend": { "displayMode": "table", "placement": "right" },
-        "pieType": "donut",
-        "tooltip": { "mode": "single" }
-      },
-      "targets": [{
-        "expr": "sum by (currency) (payments_created_total)",
-        "legendFormat": "{{currency}}"
-      }]
-    },
-
-    {
-      "id": 41,
-      "title": "📉  Error Rate по типам",
-      "description": "Разбивка ошибок: gateway failures, validation errors, kafka errors.",
-      "type": "piechart",
-      "gridPos": { "x": 8, "y": 27, "w": 8, "h": 8 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "options": {
-        "legend": { "displayMode": "table", "placement": "right" },
-        "pieType": "pie"
-      },
-      "targets": [{
-        "expr": "sum by (reason) (payments_failed_total)",
-        "legendFormat": "{{reason}}"
-      }]
-    },
-
-    {
       "id": 42,
-      "title": "📋  Статистика за период",
+      "title": "📋  Накопленные счётчики процессов",
       "type": "table",
-      "gridPos": { "x": 16, "y": 27, "w": 8, "h": 8 },
+      "gridPos": { "x": 0, "y": 27, "w": 24, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "options": {
         "sortBy": [{ "displayName": "Value", "desc": true }]

@@ -5,6 +5,8 @@ package domain
 
 import (
 	"errors"
+	"maps"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -30,8 +32,8 @@ const (
 	// StatusFailed - платёж отклонён (недостаточно средств, карта заблокирована, etc.)
 	StatusFailed PaymentStatus = "failed"
 
-	// StatusDuplicate - платёж с таким idempotency_key уже существует
-	// Возвращаем закешированный результат без повторной обработки
+	// StatusDuplicate is a legacy schema value, not a payment lifecycle state.
+	// A duplicate HTTP request replays the original response instead.
 	StatusDuplicate PaymentStatus = "duplicate"
 )
 
@@ -140,7 +142,7 @@ type IdempotencyRecord struct {
 	// При повторном запросе возвращаем ровно тот же ответ
 	Response  []byte    `db:"response"`
 	CreatedAt time.Time `db:"created_at"`
-	// ExpiresAt - ключ живёт 24 часа. После этого клиент должен генерировать новый.
+	// ExpiresAt limits the response cache; payments retain a permanent UNIQUE key.
 	ExpiresAt time.Time `db:"expires_at"`
 }
 
@@ -150,12 +152,12 @@ type IdempotencyRecord struct {
 // Проблема: если processor упал после записи платежа, но до коммита offset в Kafka,
 // при рестарте Kafka снова пришлёт это сообщение.
 // Решение: записываем offset В ТОЙ ЖЕ PostgreSQL транзакции что и платёж.
-// При рестарте читаем max обработанный offset из БД и пропускаем уже обработанные.
+// The consumer restarts from Kafka commits and uses final database state to handle replay.
 type ProcessedOffset struct {
 	Topic     string    `db:"topic"`
 	Partition int32     `db:"partition"`
-	Offset    int64     `db:"offset"`
-	UpdatedAt time.Time `db:"updated_at"`
+	Offset    int64     `db:"offset_value"`
+	UpdatedAt time.Time `db:"processed_at"`
 }
 
 // СОЗДАНИЕ И ВАЛИДАЦИЯ
@@ -176,7 +178,7 @@ type CreatePaymentRequest struct {
 // Validate проверяет корректность запроса.
 // Валидация в доменном слое - не в HTTP handler и не в БД.
 func (r *CreatePaymentRequest) Validate() error {
-	if r.IdempotencyKey == "" {
+	if strings.TrimSpace(r.IdempotencyKey) == "" {
 		return errors.New("idempotency_key is required")
 	}
 	if len(r.IdempotencyKey) > 255 {
@@ -191,10 +193,18 @@ func (r *CreatePaymentRequest) Validate() error {
 	if r.Currency == "" {
 		return errors.New("currency is required")
 	}
-	if r.Source == "" {
+	switch r.Currency {
+	case CurrencyUSD, CurrencyEUR, CurrencyRUB:
+	default:
+		return errors.New("currency must be USD, EUR or RUB")
+	}
+	if len(r.Source) > 255 || len(r.Destination) > 255 {
+		return errors.New("source and destination must be <= 255 characters")
+	}
+	if strings.TrimSpace(r.Source) == "" {
 		return errors.New("source is required")
 	}
-	if r.Destination == "" {
+	if strings.TrimSpace(r.Destination) == "" {
 		return errors.New("destination is required")
 	}
 	// Нельзя платить самому себе
@@ -209,7 +219,8 @@ func (r *CreatePaymentRequest) Validate() error {
 // Если бы ID генерировала БД (SERIAL), мы бы не знали его до INSERT.
 // С UUID v4 мы знаем ID заранее и можем использовать его в Kafka message key.
 func NewPayment(req CreatePaymentRequest) Payment {
-	now := time.Now().UTC()
+	// PostgreSQL timestamps preserve microseconds; keep cache-expiry replay identical.
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	return Payment{
 		ID:             uuid.New(),
 		IdempotencyKey: req.IdempotencyKey,
@@ -222,4 +233,37 @@ func NewPayment(req CreatePaymentRequest) Payment {
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
+}
+
+// MatchesRequest prevents reuse of a key for a different business operation.
+// An omitted metadata object and an empty object have the same meaning.
+func (p Payment) MatchesRequest(req CreatePaymentRequest) bool {
+	return p.IdempotencyKey == req.IdempotencyKey && p.Amount == req.Amount &&
+		p.Currency == req.Currency && p.Source == req.Source &&
+		p.Destination == req.Destination && maps.Equal(p.Metadata, req.Metadata)
+}
+
+// PaymentResponse is shared by the API and its transactional response cache.
+type PaymentResponse struct {
+	ID             uuid.UUID  `json:"id"`
+	IdempotencyKey string     `json:"idempotency_key"`
+	Amount         int64      `json:"amount"`
+	Currency       string     `json:"currency"`
+	Status         string     `json:"status"`
+	ErrorMessage   string     `json:"error_message,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	ProcessedAt    *time.Time `json:"processed_at,omitempty"`
+}
+
+func NewPaymentResponse(payment Payment) PaymentResponse {
+	response := PaymentResponse{
+		ID: payment.ID, IdempotencyKey: payment.IdempotencyKey,
+		Amount: int64(payment.Amount), Currency: string(payment.Currency),
+		Status: string(payment.Status), CreatedAt: payment.CreatedAt,
+		ProcessedAt: payment.ProcessedAt,
+	}
+	if payment.ErrorMessage != nil {
+		response.ErrorMessage = *payment.ErrorMessage
+	}
+	return response
 }

@@ -1,136 +1,66 @@
-# Grafana - Настройка и использование
+# Что показывают Grafana и Prometheus
 
-## Быстрый старт
+После `make up` доступны Grafana на `http://localhost:3000` (локальный вход
+`admin/admin`) и Prometheus на `http://localhost:9090`.
+Datasource и JSON-дашборды подключаются через provisioning в Docker Compose.
+Prometheus читает API на `host.docker.internal:8081` и processor на `:8082`.
+Сами Go-процессы нужно запустить отдельно.
 
-```bash
-make up
-# Открыть http://localhost:3000
-# Login: admin / admin
-```
+## Реально экспортируемые метрики
 
-Всё настраивается **автоматически** через provisioning — никаких ручных шагов не нужно.
+| Метрика | Смысл |
+|---------|-------|
+| `payments_created_total` | Новые платежи, зафиксированные API |
+| `payments_duplicates_blocked_total` | Успешные повторы одинакового HTTP-запроса без нового платежа |
+| `payments_processed_total` | Окончательно сохранённые успешные результаты processor |
+| `payments_failed_total` | Окончательно сохранённые подтверждённые отказы |
+| `payment_processing_duration_seconds` | Время попытки processor, которая сохранила окончательный результат |
+| `http_request_duration_seconds` | Длительность HTTP-запроса; метод, шаблон маршрута и статус |
+| `up` | Служебная метрика Prometheus: удалось ли опросить endpoint |
 
-## Что настроено автоматически
+Пример не экспортирует `kafka_consumer_lag` и `payments_pending_count`.
+Соответствующие панели явно помечены как требующие внешнего источника.
+**No data — не нулевое значение.** Отсутствие такой метрики также не заставит
+правило алерта на неё сработать. Lag можно посмотреть через `make kafka-lag`.
+Дополнительный Kafka/SQL exporter в этот пример не включён.
 
-### Datasource
-`docker/grafana/provisioning/datasources/prometheus.yml` — Grafana при старте
-подключается к Prometheus на `http://prometheus:9090`. Не нужно добавлять вручную.
+Счётчики созданы без меток валюты или причины отказа, поэтому разбивка по этим меткам
+не показывала бы реальные категории. Такие панели удалены.
+Kafka-дашборд теперь отличает прикладные счётчики платежей от собственных метрик Kafka:
+созданный платёж ещё не обязательно опубликован, а завершённый платёж не равен
+одному прочитанному сообщению или одному commit offset.
 
-### Дашборды
-`docker/grafana/provisioning/dashboards/dashboards.yml` — Grafana сканирует
-`docker/grafana/dashboards/` и загружает все `*.json` файлы в папку "Payment System".
+## Как читать графики
 
-## Дашборды
+- Created/sec показывает скорость создания новых платежей.
+- Completed/sec и Failed/sec показывают окончательные бизнес-результаты.
+- Duplicates Blocked/sec показывает, что HTTP-повторы распознаются.
+- Гистограмма processor относится к завершившимся попыткам обработки; она не измеряет время ожидания в outbox или Kafka.
+- HTTP latency хранится отдельно, чтобы не смешивать её с длительностью processor.
+- Таблица со значениями счётчиков показывает накопленные значения, а не количество за выбранный период. После перезапуска процесса счётчики сбрасываются.
 
-### 1. Payment System — Exactly-Once
-Главный дашборд. Открывается первым по умолчанию.
+Отношение количества повторов к запросам — диагностическая величина, а не
+«процент здоровья exactly-once». Один повтор не доказывает ошибку, а отсутствие
+повторов не доказывает корректность списаний. При обработке старой очереди скорость
+processor может законно превышать скорость новых запросов.
 
-```
-Строка 1: 6 stat-панелей (быстрый обзор)
-  💳 Created/sec   ✅ Completed/sec   ❌ Failed/sec
-  🛡 Duplicates    ⏱ Kafka Lag       🔄 Pending
-
-Строка 2: Throughput graph + Latency p50/p95/p99
-
-Строка 3: Lag по партициям + Exactly-Once Health %
-
-Строка 4: Heatmap latency распределения (полоса = нормально, разброс = проблема)
-
-Строка 5: Volume по валютам + Error breakdown + Сводная таблица
-```
-
-**Что смотреть в первую очередь:**
-- `Duplicates Blocked` > 0 при нагрузке = exactly-once работает
-- `Kafka Lag` близко к 0 = processor успевает
-- Latency heatmap = узкая полоса на 10-50ms = хорошо
-
-### 2. Kafka — Cluster Health
-Фокус на Kafka: lag по партициям, produce vs consume rate, динамика отставания.
-
-**Ключевой график — "Produce vs Consume Rate":**
-- Линии параллельны = система справляется
-- Produce выше Consume = lag растёт
-- Consume выше Produce = догоняет после инцидента
+Счётчики пишутся после фиксации БД. Падение между `COMMIT` и записью метрики может
+привести к недосчёту, поэтому финансовую сверку нужно делать по устойчивым данным.
 
 ## Алерты
 
-Prometheus rules в `docker/prometheus-rules.yml` автоматически загружаются.
+`docker/prometheus-rules.yml` монтируется в контейнер и подключён к Prometheus.
+Состояние правил доступно на `http://localhost:9090/alerts`.
 
-Просмотр: http://localhost:9090/alerts
+- `PaymentProcessorDown` использует `up` и показывает недоступность endpoint метрик.
+- `HighPaymentFailureRate` показывает долю отказов среди окончательных результатов за окно наблюдения.
+- `HighProcessingLatency` показывает высокую длительность обработки processor.
+- Правила с Kafka lag требуют отдельного exporter и без него не работают.
 
-| Алерт | Условие | Severity |
-|-------|---------|----------|
-| ExactlyOnceViolation | Processor обрабатывает > 101% от created | critical |
-| KafkaConsumerLagCritical | lag > 10 000 сообщений | critical |
-| PaymentProcessorDown | lag растёт, consume rate = 0 | critical |
-| KafkaConsumerLagGrowing | lag > 1 000 сообщений | warning |
-| HighPaymentFailureRate | failure rate > 5% | warning |
-| HighProcessingLatency | p99 > 2 секунды | warning |
+Alertmanager и маршруты отправки уведомлений здесь не настроены.
+Срабатывание правила в интерфейсе Prometheus само по себе не отправляет сообщение
+в Slack, почту или PagerDuty.
 
-Для отправки алертов в Slack/PagerDuty — добавить Alertmanager:
-```yaml
-# в docker-compose.yml:
-alertmanager:
-  image: prom/alertmanager
-  volumes:
-    - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml
-```
-
-## Ручная отладка PromQL
-
-Открой http://localhost:9090/graph и проверь:
-
-```promql
-# Все созданные платежи
-sum(payments_created_total)
-
-# Rate за последние 5 минут
-rate(payments_created_total[5m])
-
-# p99 latency
-histogram_quantile(0.99, sum(rate(payment_processing_duration_seconds_bucket[5m])) by (le))
-
-# Доля дубликатов (должна быть > 0 при нагрузке)
-sum(rate(payments_duplicates_blocked_total[5m]))
-/
-sum(rate(payments_created_total[5m]))
-
-# Consumer lag
-kafka_consumer_lag
-
-# Failure rate
-sum(rate(payments_failed_total[5m])) / sum(rate(payments_created_total[5m]))
-```
-
-## Добавить свою панель
-
-1. Открой дашборд → кнопка "+" → "Add panel"
-2. В поле Query введи PromQL выражение
-3. Выбери тип визуализации (Timeseries, Stat, Table, etc.)
-4. Save dashboard
-
-После сохранения Grafana обновит JSON в памяти.
-Чтобы зафиксировать в файл: Dashboard Settings → JSON Model → скопировать в `dashboards/*.json`.
-
-## Как работает Provisioning (теория)
-
-```
-docker compose up
-       ↓
-Grafana стартует
-       ↓
-Читает /etc/grafana/provisioning/datasources/*.yml
-       → Создаёт/обновляет datasources
-       ↓
-Читает /etc/grafana/provisioning/dashboards/*.yml
-       → Находит path: /var/lib/grafana/dashboards
-       ↓
-Сканирует *.json в этой папке
-       → Загружает дашборды в БД Grafana
-       ↓
-Каждые updateIntervalSeconds=30 проверяет изменения
-       → Автоматически применяет обновлённые JSON
-```
-
-Это означает что можно редактировать JSON файлы напрямую
-и через 30 секунд изменения появятся в Grafana — без рестарта.
+Изменения JSON-дашбордов из репозитория Grafana подхватывает через provisioning.
+Изменения через интерфейс не записываются автоматически в Git: для сохранения нужно
+экспортировать JSON и обновить соответствующий файл в `docker/grafana/dashboards/`.

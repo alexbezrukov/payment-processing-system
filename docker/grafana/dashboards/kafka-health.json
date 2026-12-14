@@ -1,7 +1,7 @@
 {
   "uid": "kafka-health",
-  "title": "Kafka — Cluster Health",
-  "description": "Здоровье Kafka кластера: lag, throughput брокеров, partition баланс",
+  "title": "Payment processing — counters and optional Kafka lag",
+  "description": "Прикладные счётчики платежей. Kafka lag требует отдельного exporter.",
   "tags": ["kafka", "infrastructure"],
   "timezone": "browser",
   "refresh": "10s",
@@ -12,7 +12,8 @@
 
     {
       "id": 1,
-      "title": "Consumer Lag — Total",
+      "title": "Consumer Lag — Total (external metric required)",
+      "description": "kafka_consumer_lag is not exported by this example. Requires an external exporter; no data does not mean zero lag.",
       "type": "stat",
       "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -33,30 +34,32 @@
 
     {
       "id": 2,
-      "title": "Messages Produced / sec",
+      "title": "Payments created / sec",
+      "description": "Committed API creations; this is not a Kafka publication counter.",
       "type": "stat",
       "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "options": { "colorMode": "background", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
       "fieldConfig": { "defaults": { "unit": "reqps", "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] } } },
-      "targets": [{ "expr": "sum(rate(payments_created_total[1m]))", "legendFormat": "msg/s" }]
+      "targets": [{ "expr": "sum(rate(payments_created_total[1m]))", "legendFormat": "payments/s" }]
     },
 
     {
       "id": 3,
-      "title": "Messages Consumed / sec",
+      "title": "Payments completed / sec",
+      "description": "Successful business results; this is not a Kafka consumption counter.",
       "type": "stat",
       "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "options": { "colorMode": "background", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
       "fieldConfig": { "defaults": { "unit": "reqps", "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] } } },
-      "targets": [{ "expr": "sum(rate(payments_processed_total[1m]))", "legendFormat": "msg/s" }]
+      "targets": [{ "expr": "sum(rate(payments_processed_total[1m]))", "legendFormat": "payments/s" }]
     },
 
     {
       "id": 4,
-      "title": "Lag Growing?",
-      "description": "> 0 = lag увеличивается (produce > consume). = 0 = успевает. < 0 = догоняет.",
+      "title": "Creation minus finalization rate (estimate)",
+      "description": "Difference between application counters, not actual Kafka lag. Crash windows can lose metric increments.",
       "type": "stat",
       "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -73,15 +76,15 @@
         }
       },
       "targets": [{
-        "expr": "sum(rate(payments_created_total[1m])) - sum(rate(payments_processed_total[1m]))",
-        "legendFormat": "produce - consume"
+        "expr": "sum(rate(payments_created_total[1m])) - (sum(rate(payments_processed_total[1m])) + sum(rate(payments_failed_total[1m])))",
+        "legendFormat": "created - finalized"
       }]
     },
 
     {
       "id": 10,
-      "title": "Consumer Lag по партициям (Timeline)",
-      "description": "Если одна партиция сильно отстаёт — проблема с конкретным consumer instance.",
+      "title": "Consumer Lag по партициям (Timeline) (external metric required)",
+      "description": "kafka_consumer_lag is not exported by this example. Requires an external exporter; no data does not mean zero lag.",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 4, "w": 24, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -109,7 +112,7 @@
 
     {
       "id": 20,
-      "title": "Produce vs Consume Rate",
+      "title": "Creation vs finalization rate (application counters)",
       "description": "Линии должны идти параллельно. Расхождение = lag растёт.",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
@@ -121,28 +124,28 @@
       "fieldConfig": {
         "defaults": { "unit": "reqps", "custom": { "lineWidth": 2 } },
         "overrides": [
-          { "matcher": { "id": "byName", "options": "produce" }, "properties": [{ "id": "color", "value": { "fixedColor": "blue", "mode": "fixed" } }] },
-          { "matcher": { "id": "byName", "options": "consume" }, "properties": [{ "id": "color", "value": { "fixedColor": "green", "mode": "fixed" } }] }
+          { "matcher": { "id": "byName", "options": "created" }, "properties": [{ "id": "color", "value": { "fixedColor": "blue", "mode": "fixed" } }] },
+          { "matcher": { "id": "byName", "options": "finalized" }, "properties": [{ "id": "color", "value": { "fixedColor": "green", "mode": "fixed" } }] }
         ]
       },
       "targets": [
         { "expr": "sum(rate(payments_created_total[1m]))", "legendFormat": "produce" },
-        { "expr": "sum(rate(payments_processed_total[1m]))", "legendFormat": "consume" }
+        { "expr": "sum(rate(payments_processed_total[1m])) + sum(rate(payments_failed_total[1m]))", "legendFormat": "consume" }
       ]
     },
 
     {
       "id": 21,
-      "title": "Offset Commits",
-      "description": "Количество Kafka offset commits. Должны коррелировать с consume rate.",
+      "title": "Confirmed payment rejections / sec",
+      "description": "Confirmed rejected payment results, not Kafka offset commits.",
       "type": "timeseries",
       "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "options": { "tooltip": { "mode": "multi" }, "legend": { "displayMode": "list", "placement": "bottom" } },
       "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "lineWidth": 1, "fillOpacity": 10 } } },
       "targets": [{
-        "expr": "sum(rate(payments_processed_total[1m]))",
-        "legendFormat": "offset commits/s (approx)"
+        "expr": "sum(rate(payments_failed_total[1m]))",
+        "legendFormat": "rejected/s"
       }]
     }
   ]

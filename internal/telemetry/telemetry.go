@@ -15,6 +15,7 @@ package telemetry
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	otelprometheus "go.opentelemetry.io/otel/exporters/prometheus"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -44,6 +46,7 @@ type Telemetry struct {
 	TracerProvider *sdktrace.TracerProvider
 	MeterProvider  *sdkmetric.MeterProvider
 	Metrics        *Metrics
+	server         *http.Server
 }
 
 // Metrics - все Prometheus метрики.
@@ -63,7 +66,7 @@ type Metrics struct {
 	PaymentsFailed metric.Int64Counter
 
 	// payments_duplicates_blocked_total - заблокировано idempotency key.
-	// Главная метрика exactly-once: ненулевое значение при нагрузке = работает.
+	// Counts prevented duplicate HTTP requests; it cannot prove gateway correctness.
 	DuplicatesBlocked metric.Int64Counter
 
 	// Гистограммы (Float64Histogram)
@@ -74,6 +77,7 @@ type Metrics struct {
 	//   API: от получения HTTP запроса до записи в БД
 	//   Processor: от чтения Kafka до завершения обработки
 	ProcessingDuration metric.Float64Histogram
+	HTTPDuration       metric.Float64Histogram
 }
 
 // New инициализирует telemetry.
@@ -97,13 +101,14 @@ func New(cfg Config) (*Telemetry, error) {
 	// Управляет трейсами. AlwaysSample = 100% сэмплинг (для dev).
 	// В production: sdktrace.ParentBased(sdktrace.TraceIDRatioBased(0.1))
 	// Без OTLP экспортёра spans остаются локально - добавь при необходимости:
-	//   exp, _ := otlptracehttp.New(ctx, otlptracehttp.WithEndpoint(cfg.OTLPEndpoint))
+	//   exp, _ := otlptracehttp.New(ctx, otlptracehttp.WithEndpoint("collector:4318"))
 	//   sdktrace.WithBatcher(exp)
 	tracerProvider := sdktrace.NewTracerProvider(
 		sdktrace.WithSampler(sdktrace.AlwaysSample()),
 		sdktrace.WithResource(res),
 	)
 	otel.SetTracerProvider(tracerProvider)
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
 
 	// MeterProvider + Prometheus Exporter
 	// otelprometheus регистрирует сборщик в prometheus.DefaultRegisterer.
@@ -126,31 +131,33 @@ func New(cfg Config) (*Telemetry, error) {
 		return nil, fmt.Errorf("failed to create metrics: %w", err)
 	}
 
-	// HTTP /metrics эндпоинт
-	// Prometheus scrapes этот URL каждые 15 секунд.
+	// Bind synchronously: an occupied metrics port is a visible startup error.
+	listener, err := net.Listen("tcp", cfg.MetricsPort)
+	if err != nil {
+		_ = meterProvider.Shutdown(context.Background())
+		_ = tracerProvider.Shutdown(context.Background())
+		return nil, fmt.Errorf("listen for metrics: %w", err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.HandlerFor(prometheus.DefaultGatherer,
+		promhttp.HandlerOpts{EnableOpenMetrics: true}))
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := &http.Server{
+		Handler: mux, ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second,
+	}
 	go func() {
-		mux := http.NewServeMux()
-		mux.Handle("/metrics", promhttp.HandlerFor(
-			prometheus.DefaultGatherer,
-			promhttp.HandlerOpts{EnableOpenMetrics: true},
-		))
-		mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		})
-		srv := &http.Server{
-			Addr:         cfg.MetricsPort,
-			Handler:      mux,
-			ReadTimeout:  5 * time.Second,
-			WriteTimeout: 10 * time.Second,
+		if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
+			otel.Handle(err)
 		}
-		// Намеренно игнорируем ошибку - если порт занят, metrics просто не работают
-		_ = srv.ListenAndServe()
 	}()
 
 	return &Telemetry{
 		TracerProvider: tracerProvider,
 		MeterProvider:  meterProvider,
 		Metrics:        metrics,
+		server:         srv,
 	}, nil
 }
 
@@ -189,7 +196,7 @@ func newMetrics(meter metric.Meter) (*Metrics, error) {
 	duplicatesBlocked, err := meter.Int64Counter(
 		"payments_duplicates_blocked_total",
 		metric.WithDescription("Total number of duplicate payment requests blocked by idempotency key. "+
-			"Non-zero value during load = exactly-once is working correctly."),
+			"Counts rejected duplicate requests; it does not prove end-to-end exactly-once."),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("payments_duplicates_blocked_total: %w", err)
@@ -211,18 +218,27 @@ func newMetrics(meter metric.Meter) (*Metrics, error) {
 		return nil, fmt.Errorf("payment_processing_duration_seconds: %w", err)
 	}
 
+	httpDuration, err := meter.Float64Histogram("http_request_duration_seconds",
+		metric.WithDescription("HTTP request duration in seconds"),
+		metric.WithExplicitBucketBoundaries(0.005, 0.010, 0.025, 0.050, 0.100, 0.250, 0.500, 1, 2, 5))
+	if err != nil {
+		return nil, err
+	}
+
 	return &Metrics{
 		PaymentsCreated:    paymentsCreated,
 		PaymentsProcessed:  paymentsProcessed,
 		PaymentsFailed:     paymentsFailed,
 		DuplicatesBlocked:  duplicatesBlocked,
 		ProcessingDuration: processingDuration,
+		HTTPDuration:       httpDuration,
 	}, nil
 }
 
 // Shutdown сбрасывает буферизованные spans и метрики.
 // Вызывать в defer в main() перед выходом.
 func (t *Telemetry) Shutdown(ctx context.Context) {
+	_ = t.server.Shutdown(ctx)
 	_ = t.TracerProvider.Shutdown(ctx)
 	_ = t.MeterProvider.Shutdown(ctx)
 }
@@ -233,17 +249,33 @@ func (t *Telemetry) Shutdown(ctx context.Context) {
 // чтобы записать его в span и метрики.
 type wrappedResponseWriter struct {
 	http.ResponseWriter
-	statusCode int
+	statusCode  int
+	wroteHeader bool
 }
 
 func (w *wrappedResponseWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	if code >= 100 && code < 200 {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	w.wroteHeader = true
 	w.statusCode = code
 	w.ResponseWriter.WriteHeader(code)
 }
 
+func (w *wrappedResponseWriter) Write(data []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(data)
+}
+
 // HTTPMiddleware добавляет к каждому HTTP запросу:
 //   - OpenTelemetry span с атрибутами запроса/ответа
-//   - Запись в histogram payment_processing_duration_seconds
+//   - Запись в histogram http_request_duration_seconds
 //
 // Использование:
 //
@@ -259,17 +291,23 @@ func HTTPMiddleware(metrics *Metrics) func(http.Handler) http.Handler {
 			// Создаём span для этого HTTP запроса.
 			// Вложенные spans (handleCreatePayment, postgres query) станут его child spans.
 			tracer := otel.Tracer("http-server")
-			ctx, span := tracer.Start(r.Context(), r.Method+" "+r.URL.Path,
+			ctx, span := tracer.Start(otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header)), r.Method,
 				trace.WithAttributes(
 					attribute.String("http.method", r.Method),
-					attribute.String("http.route", r.URL.Path),
 					attribute.String("http.user_agent", r.UserAgent()),
 				),
 			)
 			defer span.End()
 
 			rw := &wrappedResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
-			next.ServeHTTP(rw, r.WithContext(ctx))
+			routedRequest := r.WithContext(ctx)
+			next.ServeHTTP(rw, routedRequest)
+			route := routedRequest.Pattern
+			if route == "" {
+				route = "unmatched"
+			}
+			span.SetName(route)
+			span.SetAttributes(attribute.String("http.route", route))
 
 			duration := time.Since(start).Seconds()
 
@@ -280,10 +318,9 @@ func HTTPMiddleware(metrics *Metrics) func(http.Handler) http.Handler {
 
 			// Записываем latency с лейблами метода и статуса.
 			// В Grafana: histogram_quantile(0.99, rate(payment_processing_duration_seconds_bucket[1m]))
-			metrics.ProcessingDuration.Record(ctx, duration,
+			metrics.HTTPDuration.Record(ctx, duration,
 				metric.WithAttributes(
 					attribute.String("http.method", r.Method),
-					attribute.String("http.route", r.URL.Path),
 					attribute.Int("http.status_code", rw.statusCode),
 				),
 			)

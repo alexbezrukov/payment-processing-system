@@ -29,7 +29,7 @@ up: ## Запустить инфраструктуру (Kafka + PostgreSQL + UI)
 	@echo "  Kafka UI:   http://localhost:8090"
 	@echo "  Grafana:    http://localhost:3000  (admin/admin)"
 	@echo "  Prometheus: http://localhost:9090"
-	@echo "  PostgreSQL: localhost:5432"
+	@echo "  PostgreSQL: localhost:5433"
 	@echo ""
 
 # Внутренняя цель: ждём пока kafka1 не будет готов принимать команды.
@@ -72,20 +72,18 @@ kafka-topics: ## Создать Kafka топики с правильными н�
 		--replication-factor 3 \
 		--config min.insync.replicas=2 \
 		--config retention.ms=604800000 \
-		--config cleanup.policy=delete \
-		|| true
+		--config cleanup.policy=delete
 	@docker exec kafka1 kafka-topics \
 		--bootstrap-server localhost:29092 \
 		--create --if-not-exists \
 		--topic payments.dlq \
 		--partitions 1 \
 		--replication-factor 3 \
-		--config retention.ms=2592000000 \
-		|| true
+		--config retention.ms=2592000000
 	@echo "$(GREEN)Topics created:$(NC)"
 	@docker exec kafka1 kafka-topics \
 		--bootstrap-server localhost:29092 \
-		--list || true
+		--list
 
 kafka-describe: ## Детальная информация о топиках
 	@docker exec kafka1 kafka-topics \
@@ -117,24 +115,26 @@ kafka-offsets: ## Показать offsets всех топиков
 
 # DATABASE
 
-migrate: ## Применить миграции
-	@echo "$(YELLOW)Running migrations...$(NC)"
-	@PGPASSWORD=payments psql -h localhost -U payments -d payments \
-		-f migrations/001_initial_schema.sql 2>&1 | \
-		grep -v "already exists" || true
-	@echo "$(GREEN)Migrations applied$(NC)"
+migrate: ## Применить начальную схему к пустой БД и дополнительные индексы
+	@schema_exists=$$(psql "$(DB_URL)" -v ON_ERROR_STOP=1 -Atc "SELECT to_regclass('public.payments') IS NOT NULL") || exit $$?; \
+	if [ "$$schema_exists" = "f" ]; then \
+		psql "$(DB_URL)" -v ON_ERROR_STOP=1 -1 -f migrations/001_initial_schema.sql; \
+	else \
+		echo "Initial schema is already present; preserving existing data"; \
+	fi
+	psql "$(DB_URL)" -v ON_ERROR_STOP=1 -f migrations/002_indexes_and_maintenance.sql
 
 db-shell: ## Открыть psql консоль
-	PGPASSWORD=payments psql -h localhost -U payments -d payments
+	psql "$(DB_URL)" -v ON_ERROR_STOP=1
 
 db-stats: ## Статистика платежей в БД
-	@PGPASSWORD=payments psql -h localhost -U payments -d payments -p 5433 \
-		-c "SELECT status, COUNT(*) as count, SUM(amount)/100.0 as total_usd FROM payments GROUP BY status ORDER BY count DESC;" \
+	@psql "$(DB_URL)" -v ON_ERROR_STOP=1 \
+		-c "SELECT currency, status, COUNT(*) as count, SUM(amount)/100.0 as total FROM payments GROUP BY currency, status ORDER BY count DESC;" \
 		-c "SELECT 'Idempotency keys' as metric, COUNT(*) as count FROM idempotency_keys UNION ALL SELECT 'Processed Kafka offsets', COUNT(*) FROM processed_kafka_offsets UNION ALL SELECT 'Outbox pending', COUNT(*) FROM outbox_events WHERE status = 'pending';"
 
 db-reset: ## Очистить все данные (осторожно!)
 	@echo "$(YELLOW)Resetting database...$(NC)"
-	@PGPASSWORD=payments psql -h localhost -U payments -d payments \
+	@psql "$(DB_URL)" -v ON_ERROR_STOP=1 \
 		-c "TRUNCATE payments, idempotency_keys, processed_kafka_offsets, outbox_events CASCADE;"
 	@echo "$(GREEN)Database reset$(NC)"
 
@@ -151,7 +151,7 @@ run-api: ## Запустить Payment API
 	DATABASE_URL=$(DB_URL) \
 	KAFKA_BROKERS=$(KAFKA_BROKERS) \
 	KAFKA_TOPIC=payments \
-	go run ./cmd/api/main.go
+	go run ./cmd/api
 
 run-processor: ## Запустить Payment Processor
 	@echo "$(GREEN)Starting Payment Processor$(NC)"
@@ -159,7 +159,7 @@ run-processor: ## Запустить Payment Processor
 	KAFKA_BROKERS=$(KAFKA_BROKERS) \
 	KAFKA_TOPIC=payments \
 	KAFKA_CONSUMER_GROUP_ID=payment-processor-v1 \
-	go run ./cmd/processor/main.go
+	go run ./cmd/processor
 
 # ТЕСТЫ
 
@@ -242,7 +242,7 @@ demo: ## Полная демонстрация exactly-once
 	ID1=$$(echo $$R1 | python3 -c "import sys,json;print(json.load(sys.stdin).get('id','?'))" 2>/dev/null); \
 	ID2=$$(echo $$R2 | python3 -c "import sys,json;print(json.load(sys.stdin).get('id','?'))" 2>/dev/null); \
 	if [ "$$ID1" = "$$ID2" ] && [ "$$ID1" != "?" ]; then \
-		echo "$(GREEN)✓ EXACTLY-ONCE: оба ответа вернули тот же payment_id=$$ID1$(NC)"; \
+		echo "$(GREEN)✓ HTTP IDEMPOTENCY: оба ответа вернули тот же payment_id=$$ID1$(NC)"; \
 	else \
 		echo "$(YELLOW)IDs: $$ID1 vs $$ID2$(NC)"; \
 	fi

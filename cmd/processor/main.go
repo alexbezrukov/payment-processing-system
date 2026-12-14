@@ -2,10 +2,9 @@
 // Читает платежи из Kafka, обрабатывает идемпотентно, пишет результат в PostgreSQL.
 //
 // Exactly-once гарантии:
-//   1. ProcessPaymentWithOffset - атомарно записывает payment + kafka offset в БД.
-//      При рестарте: уже обработанный offset-> пропуск (идемпотентно).
-//   2. UpdatePaymentStatus с CAS - обновляет только при ожидаемом статусе.
-//   3. При исчерпании ретраев -> Dead Letter Queue.
+//   1. The final payment result and Kafka offset commit together in PostgreSQL.
+//   2. Retries reuse the same gateway idempotency key.
+//   3. Confirmed rejections go to DLQ; uncertain outcomes remain retryable.
 
 package main
 
@@ -13,7 +12,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand"
 	"os"
 	"os/signal"
 	"syscall"
@@ -32,6 +30,13 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	logger, _ := zap.NewProduction()
 	defer logger.Sync()
 
@@ -61,8 +66,13 @@ func main() {
 	if err != nil {
 		logger.Fatal("failed to connect to postgres", zap.Error(err))
 	}
+	defer repo.DB().Close()
+	repo.DB().SetMaxOpenConns(cfg.Postgres.MaxOpenConns)
+	repo.DB().SetMaxIdleConns(cfg.Postgres.MaxIdleConns)
+	repo.DB().SetConnMaxLifetime(cfg.Postgres.ConnMaxLifetime)
+	repo.DB().SetConnMaxIdleTime(cfg.Postgres.ConnMaxIdleTime)
 
-	// Dead Letter Queue принимает платежи которые не удалось обработать после maxRetries.
+	// Dead Letter Queue receives confirmed, non-retryable gateway rejections.
 	// Оператор может потом проанализировать и воспроизвести.
 	dlqProducer, err := kafka.NewProducer(
 		kafka.DefaultProducerConfig(cfg.Kafka.Brokers, cfg.Kafka.DLQTopic),
@@ -94,6 +104,7 @@ func main() {
 
 	// RUN
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	go func() {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
@@ -109,14 +120,13 @@ func main() {
 	)
 
 	if err := consumer.Run(ctx); err != nil {
-		logger.Error("consumer stopped with error", zap.Error(err))
+		return fmt.Errorf("consumer stopped: %w", err)
 	}
 	logger.Info("payment processor stopped")
+	return nil
 }
 
 // PAYMENT PROCESSOR
-
-const maxRetries = 3
 
 // PaymentProcessor - бизнес-логика обработки платежей.
 type PaymentProcessor struct {
@@ -140,14 +150,8 @@ func NewPaymentProcessor(
 	}
 }
 
-// HandleEvent - точка входа для Kafka consumer.
-// ДОЛЖЕН быть идемпотентным: один и тот же event -> один и тот же результат.
-//
-// Возвращает nil -> consumer коммитит offset (обработка завершена).
-// Возвращает err -> consumer НЕ коммитит offset, Kafka повторит сообщение.
-//
-// Retryable ошибки (временный сбой gateway) -> возвращаем error.
-// Non-retryable (недостаточно средств, невалидные данные) -> DLQ, возвращаем nil.
+// HandleEvent returns nil only after a final result is durably recorded.
+// Any error keeps the Kafka message uncommitted.
 func (p *PaymentProcessor) HandleEvent(ctx context.Context, event domain.PaymentEvent) error {
 	ctx, span := otel.Tracer("payment-processor").Start(ctx, "HandleEvent")
 	defer span.End()
@@ -160,148 +164,78 @@ func (p *PaymentProcessor) HandleEvent(ctx context.Context, event domain.Payment
 		attribute.Int64("kafka.offset", event.Payment.KafkaOffset),
 	)
 
-	switch event.EventType {
-	case domain.EventPaymentCreated:
-		err := p.handlePaymentCreated(ctx, event)
-		if err != nil {
-			// Если ошибка non-retryable - отправляем в DLQ и возвращаем nil
-			// чтобы consumer закоммитил offset и не застрял навсегда.
-			if isNonRetryableError(err) {
-				p.logger.Warn("non-retryable error, sending to DLQ",
-					zap.String("payment_id", event.Payment.ID.String()),
-					zap.Error(err),
-				)
-				p.sendToDLQ(ctx, event, err)
-				return nil // offset будет закоммичен
-			}
-			return err // retryable - Kafka повторит
-		}
-		return nil
-
-	default:
-		p.logger.Warn("unknown event type, skipping",
-			zap.String("type", string(event.EventType)),
-			zap.String("payment_id", event.Payment.ID.String()),
-		)
-		return nil
+	if event.Version != 1 || event.EventType != domain.EventPaymentCreated {
+		return fmt.Errorf("unsupported payment event: version=%d type=%s", event.Version, event.EventType)
 	}
+	return p.handlePaymentCreated(ctx, event)
 }
 
-// handlePaymentCreated обрабатывает создание платежа.
-func (p *PaymentProcessor) handlePaymentCreated(ctx context.Context,
-	event domain.PaymentEvent) error {
-	ctx, span := otel.Tracer("payment-processor").Start(ctx, "handlePaymentCreated")
-	defer span.End()
-
-	payment := event.Payment
+// handlePaymentCreated uses the database as the source of truth. Kafka carries
+// a copy of the request, but cannot override an existing payment's amount or key.
+func (p *PaymentProcessor) handlePaymentCreated(ctx context.Context, event domain.PaymentEvent) error {
 	start := time.Now()
-
-	p.logger.Info("processing payment",
-		zap.String("payment_id", payment.ID.String()),
-		zap.Int64("amount", int64(payment.Amount)),
-		zap.String("currency", string(payment.Currency)),
-		zap.String("topic", payment.KafkaTopic),
-		zap.Int32("partition", payment.KafkaPartition),
-		zap.Int64("offset", payment.KafkaOffset),
-	)
-
-	// Шаг 1: Атомарная запись payment + kafka offset
-	// Если offset уже в processed_kafka_offsets -> возвращает nil (идемпотентно).
-	// Если платёж уже в payments (by idempotency_key) -> ON CONFLICT DO NOTHING.
-	if err := p.repo.ProcessPaymentWithOffset(ctx, payment); err != nil {
-		span.RecordError(err)
-		return fmt.Errorf("ProcessPaymentWithOffset: %w", err)
+	stored, err := p.repo.GetPayment(ctx, event.Payment.ID)
+	if err != nil {
+		return fmt.Errorf("load payment: %w", err)
+	}
+	if !stored.MatchesRequest(domain.CreatePaymentRequest{
+		IdempotencyKey: event.Payment.IdempotencyKey,
+		Amount:         event.Payment.Amount, Currency: event.Payment.Currency,
+		Source: event.Payment.Source, Destination: event.Payment.Destination,
+		Metadata: event.Payment.Metadata,
+	}) {
+		return errors.New("event does not match the stored payment")
 	}
 
-	// Шаг 2: pending -> processing (CAS)
-	if err := p.repo.UpdatePaymentStatus(ctx,
-		payment.ID, domain.StatusPending, domain.StatusProcessing, nil,
-	); err != nil {
-		// Проверяем реальный статус
-		existing, dbErr := p.repo.GetPayment(ctx, payment.ID)
-		if dbErr != nil {
-			span.RecordError(dbErr)
-			return fmt.Errorf("get payment after CAS fail: %w", dbErr)
-		}
-		// Уже в финальном статусе предыдущий ретрай завершил обработку
-		if existing.Status == domain.StatusCompleted || existing.Status == domain.StatusFailed {
-			p.logger.Info("payment already in final state, skipping",
-				zap.String("payment_id", payment.ID.String()),
-				zap.String("status", string(existing.Status)),
-			)
-			return nil
-		}
-		// Статус processing предыдущий ретрай начал обработку но не завершил
-		// Продолжаем обработку (gateway вызовем снова с тем же idempotency key)
-		if existing.Status == domain.StatusProcessing {
-			p.logger.Warn("payment stuck in processing, retrying gateway call",
-				zap.String("payment_id", payment.ID.String()),
-			)
-		}
+	payment := *stored
+	payment.KafkaTopic = event.Payment.KafkaTopic
+	payment.KafkaPartition = event.Payment.KafkaPartition
+	payment.KafkaOffset = event.Payment.KafkaOffset
+	if payment.Status == domain.StatusCompleted || payment.Status == domain.StatusFailed {
+		// An outbox replay may have a new Kafka offset. Do not call the gateway.
+		return p.repo.ProcessPaymentWithOffset(ctx, payment)
 	}
 
-	// Шаг 3: Вызов платёжного шлюза
-	// Передаём payment.IdempotencyKey в шлюз - он тоже дедуплицирует на своей стороне.
+	if payment.Status == domain.StatusPending {
+		if err := p.repo.UpdatePaymentStatus(ctx, payment.ID,
+			domain.StatusPending, domain.StatusProcessing, nil); err != nil {
+			return err
+		}
+	} else if payment.Status != domain.StatusProcessing {
+		return fmt.Errorf("unexpected payment status %s", payment.Status)
+	}
+
 	result, gatewayErr := p.processWithGateway(ctx, payment)
-
-	// Шаг 4: Записываем финальный статус
 	if gatewayErr != nil {
-		errMsg := gatewayErr.Error()
-		span.RecordError(gatewayErr)
-
-		if updateErr := p.repo.UpdatePaymentStatus(ctx,
-			payment.ID, domain.StatusProcessing, domain.StatusFailed, &errMsg,
-		); updateErr != nil {
-			// Логируем но не прерываем - финальный статус важнее
-			p.logger.Error("failed to mark payment as failed",
-				zap.String("payment_id", payment.ID.String()),
-				zap.Error(updateErr),
-			)
+		if !isNonRetryableError(gatewayErr) {
+			// A timeout is an UNKNOWN result, not a confirmed rejection.
+			// Leave the payment processing and reuse the same gateway key.
+			return gatewayErr
 		}
+		payment.Status = domain.StatusFailed
+		reason := gatewayErr.Error()
+		payment.ErrorMessage = &reason
+		event.Payment = payment
+		if err := p.sendToDLQ(ctx, event, gatewayErr); err != nil {
+			return err
+		}
+	} else {
+		payment.Status = domain.StatusCompleted
+		payment.ErrorMessage = nil
+	}
 
-		// Метрика failures
+	// Only now is the business result known. Save result + offset atomically.
+	if err := p.repo.ProcessPaymentWithOffset(ctx, payment); err != nil {
+		return fmt.Errorf("save payment result and offset: %w", err)
+	}
+	if gatewayErr != nil {
 		p.tel.Metrics.PaymentsFailed.Add(ctx, 1)
-
-		p.logger.Warn("payment processing failed",
-			zap.String("payment_id", payment.ID.String()),
-			zap.String("error", gatewayErr.Error()),
-		)
-
-		return gatewayErr // caller решит retryable или нет
+	} else {
+		p.tel.Metrics.PaymentsProcessed.Add(ctx, 1)
+		p.logger.Info("payment completed", zap.String("payment_id", payment.ID.String()),
+			zap.String("gateway_reference", result.GatewayReference))
 	}
-
-	// Успех
-	if updateErr := p.repo.UpdatePaymentStatus(ctx,
-		payment.ID, domain.StatusProcessing, domain.StatusCompleted, nil,
-	); updateErr != nil {
-		// Критичная ситуация: деньги списаны, но статус не обновился.
-		// Логируем с максимальным уровнем - нужно ручное вмешательство.
-		p.logger.Error("CRITICAL: payment completed at gateway but failed to update status",
-			zap.String("payment_id", payment.ID.String()),
-			zap.String("gateway_ref", result.GatewayReference),
-			zap.Error(updateErr),
-		)
-		span.RecordError(updateErr)
-		// Возвращаем ошибку -> Kafka повторит -> ProcessPaymentWithOffset пропустит offset
-		//-> GetPayment покажет что payment уже в processing -> попробуем UpdateStatus снова
-		return fmt.Errorf("failed to mark payment completed: %w", updateErr)
-	}
-
-	duration := time.Since(start).Seconds()
-	p.tel.Metrics.PaymentsProcessed.Add(ctx, 1)
-	p.tel.Metrics.ProcessingDuration.Record(ctx, duration)
-
-	span.SetAttributes(
-		attribute.String("gateway.reference", result.GatewayReference),
-		attribute.Float64("processing.seconds", duration),
-	)
-
-	p.logger.Info("payment completed successfully",
-		zap.String("payment_id", payment.ID.String()),
-		zap.String("gateway_ref", result.GatewayReference),
-		zap.Float64("duration_sec", duration),
-	)
-
+	p.tel.Metrics.ProcessingDuration.Record(ctx, time.Since(start).Seconds())
 	return nil
 }
 
@@ -323,61 +257,28 @@ func (e *GatewayError) Error() string {
 	return fmt.Sprintf("[%s] %s", e.Code, e.Message)
 }
 
-// processWithGateway вызывает внешний платёжный шлюз.
-//
-// В production замени на реальный вызов, например Stripe:
-//
-//	stripe.PaymentIntents.Create(
-//	    &stripe.PaymentIntentParams{
-//	        Amount:   stripe.Int64(int64(payment.Amount)),
-//	        Currency: stripe.String(strings.ToLower(string(payment.Currency))),
-//	    },
-//	    &stripe.RequestParams{
-//	        // Передаём наш idempotency key в Stripe!
-//	        // Stripe на своей стороне тоже дедуплицирует.
-//	        IdempotencyKey: stripe.String(payment.IdempotencyKey),
-//	    },
-//	)
-func (p *PaymentProcessor) processWithGateway(ctx context.Context,
-	payment domain.Payment) (*GatewayResult, error) {
-	ctx, span := otel.Tracer("payment-processor").Start(ctx, "processWithGateway")
-	defer span.End()
+// processWithGateway is a deterministic teaching stub; it moves no money.
+// A real gateway MUST persist results by idempotency key across processes and
+// restarts. A stable string alone is not a substitute for that gateway contract.
+func (p *PaymentProcessor) processWithGateway(ctx context.Context, payment domain.Payment) (*GatewayResult, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(time.Duration(10+payment.Amount%190) * time.Millisecond):
+	}
 
-	span.SetAttributes(
-		attribute.String("gateway", "mock"),
-		attribute.Int64("amount", int64(payment.Amount)),
-		attribute.String("idempotency_key", payment.IdempotencyKey),
-	)
-
-	// Симуляция распределения ошибок:
-	//   90% - успех
-	//    7% - недостаточно средств (non-retryable)
-	//    3% - таймаут шлюза (retryable)
-	switch n := rand.Intn(100); {
-	case n < 3:
+	switch payment.Source {
+	case "card_insufficient_funds":
 		return nil, &GatewayError{
-			Code:      "GATEWAY_TIMEOUT",
-			Message:   "payment gateway temporarily unavailable",
-			Retryable: true,
+			Code: "INSUFFICIENT_FUNDS", Message: "card has insufficient funds", Retryable: false,
 		}
-	case n < 10:
+	case "card_gateway_timeout":
 		return nil, &GatewayError{
-			Code:      "INSUFFICIENT_FUNDS",
-			Message:   "card has insufficient funds",
-			Retryable: false,
+			Code: "GATEWAY_TIMEOUT", Message: "payment gateway temporarily unavailable", Retryable: true,
 		}
 	default:
-		// Симулируем задержку шлюза 10–200ms
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(time.Duration(10+payment.Amount%190) * time.Millisecond):
-		}
 		return &GatewayResult{
-			GatewayReference: fmt.Sprintf("gw_%s_%d",
-				payment.ID.String()[:8],
-				time.Now().UnixMilli(),
-			),
+			GatewayReference: "gw_" + uuid.NewSHA1(uuid.NameSpaceOID, []byte(payment.IdempotencyKey)).String(),
 		}, nil
 	}
 }
@@ -394,57 +295,16 @@ func isNonRetryableError(err error) bool {
 	return false
 }
 
-// sendToDLQ отправляет необработанный платёж в Dead Letter Queue.
-//
-// DLQ позволяет:
-//   - Не застревать на одном проблемном сообщении навсегда
-//   - Анализировать причины сбоев
-//   - Воспроизводить исправленные сообщения вручную
-//
-// После отправки в DLQ - возвращаем nil из HandleEvent,
-// consumer закоммитит offset и продолжит обработку следующих сообщений.
-func (p *PaymentProcessor) sendToDLQ(ctx context.Context, event domain.PaymentEvent, reason error) {
-	ctx, span := otel.Tracer("payment-processor").Start(ctx, "sendToDLQ")
-	defer span.End()
-
-	p.logger.Error("sending payment to DLQ",
-		zap.String("payment_id", event.Payment.ID.String()),
-		zap.String("reason", reason.Error()),
-		zap.Int32("kafka_partition", event.Payment.KafkaPartition),
-		zap.Int64("kafka_offset", event.Payment.KafkaOffset),
-	)
-
-	// Создаём новое событие с типом Failed для DLQ
-	dlqEvent := domain.PaymentEvent{
-		EventID:   uuid.New(),
-		EventType: domain.EventPaymentFailed,
-		EventTime: time.Now().UTC(),
-		Version:   event.Version,
-		Payment:   event.Payment,
+// sendToDLQ waits for delivery confirmation. If it fails, the original
+// message remains uncommitted. A crash can still duplicate DLQ events, so the
+// original EventID is retained for downstream deduplication.
+func (p *PaymentProcessor) sendToDLQ(ctx context.Context, event domain.PaymentEvent, reason error) error {
+	event.EventType = domain.EventPaymentFailed
+	event.Payment.Status = domain.StatusFailed
+	message := reason.Error()
+	event.Payment.ErrorMessage = &message
+	if err := p.dlqProducer.PublishPaymentEvent(ctx, event); err != nil {
+		return fmt.Errorf("publish rejected payment to DLQ: %w", err)
 	}
-
-	if err := p.dlqProducer.PublishPaymentEvent(ctx, dlqEvent); err != nil {
-		// Если даже в DLQ не удалось - критическая ситуация.
-		// Логируем максимально подробно для ручного восстановления.
-		p.logger.Error("CRITICAL: failed to send to DLQ, payment may require manual intervention",
-			zap.String("payment_id", event.Payment.ID.String()),
-			zap.String("original_error", reason.Error()),
-			zap.Error(err),
-		)
-		span.RecordError(err)
-		return
-	}
-
-	span.SetAttributes(attribute.Bool("dlq.sent", true))
-
-	// Обновляем статус платежа в БД
-	errMsg := fmt.Sprintf("sent to DLQ: %s", reason.Error())
-	if updateErr := p.repo.UpdatePaymentStatus(ctx,
-		event.Payment.ID, domain.StatusProcessing, domain.StatusFailed, &errMsg,
-	); updateErr != nil {
-		p.logger.Warn("failed to update payment status after DLQ send",
-			zap.String("payment_id", event.Payment.ID.String()),
-			zap.Error(updateErr),
-		)
-	}
+	return nil
 }

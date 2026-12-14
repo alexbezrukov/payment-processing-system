@@ -2,7 +2,7 @@
 #
 # Alerting rules для Prometheus.
 # Эти правила вычисляются каждые evaluation_interval секунд.
-# При срабатывании — Prometheus отправляет в Alertmanager.
+# Prometheus evaluates these locally; delivery needs a separately configured Alertmanager.
 #
 # Для просмотра алертов: http://localhost:9090/alerts
 
@@ -12,26 +12,9 @@ groups:
     interval: 30s
     rules:
 
-      # ── EXACTLY-ONCE НАРУШЕНО ───────────────────────────────
-      # Этот алерт означает что что-то прошло через все три уровня защиты.
-      # Такого не должно быть никогда в нормальной работе.
-      - alert: ExactlyOnceViolation
-        expr: |
-          sum(rate(payments_created_total[5m])) > 0
-          AND
-          sum(payments_duplicates_blocked_total) == 0
-          AND
-          sum(rate(payments_processed_total[5m])) > sum(rate(payments_created_total[5m])) * 1.01
-        for: 2m
-        labels:
-          severity: critical
-          team: payments
-        annotations:
-          summary: "Possible exactly-once violation detected"
-          description: |
-            Processor обрабатывает больше платежей чем создаёт API.
-            Это может означать дублирование обработки.
-            Проверить: SELECT idempotency_key, COUNT(*) FROM payments GROUP BY idempotency_key HAVING COUNT(*) > 1;
+      # Counter ratios cannot establish an exactly-once violation: a processor
+      # can legitimately drain an old backlog faster than new requests arrive.
+      # kafka_consumer_lag rules below require a separate exporter (not bundled).
 
       # ── CONSUMER LAG КРИТИЧЕСКИЙ ────────────────────────────
       - alert: KafkaConsumerLagCritical
@@ -50,16 +33,14 @@ groups:
       # ── PROCESSOR ОСТАНОВИЛСЯ ───────────────────────────────
       - alert: PaymentProcessorDown
         expr: |
-          sum(kafka_consumer_lag) > 0
-          AND
-          sum(rate(payments_processed_total[3m])) == 0
+          up{job="payment-processor"} == 0
         for: 3m
         labels:
           severity: critical
           team: payments
         annotations:
           summary: "Payment processor is not consuming messages"
-          description: "Lag растёт но processor ничего не обрабатывает. Возможно упал."
+          description: "Prometheus не может получить метрики processor. Проверить процесс и доступность порта 8082."
 
   - name: payment-system-warning
     interval: 60s
@@ -81,7 +62,7 @@ groups:
         expr: |
           sum(rate(payments_failed_total[5m]))
           /
-          (sum(rate(payments_created_total[5m])) + 0.001)
+          (sum(rate(payments_processed_total[5m])) + sum(rate(payments_failed_total[5m])))
           > 0.05
         for: 5m
         labels:
@@ -89,7 +70,7 @@ groups:
           team: payments
         annotations:
           summary: "Payment failure rate is {{ $value | humanizePercentage }}"
-          description: "Более 5% платежей завершается с ошибкой. Проверить payment gateway."
+          description: "Более 5% окончательных результатов в этом окне — отказы. Проверить payment gateway."
 
       # ── ВЫСОКАЯ LATENCY ─────────────────────────────────────
       - alert: HighProcessingLatency
@@ -105,13 +86,5 @@ groups:
           summary: "p99 latency is {{ $value }}s (threshold: 2s)"
           description: "99-й перцентиль latency превысил 2 секунды. Проверить PostgreSQL и payment gateway."
 
-      # ── МНОГО PENDING ПЛАТЕЖЕЙ ──────────────────────────────
-      - alert: TooManyPendingPayments
-        expr: payments_pending_count > 500
-        for: 10m
-        labels:
-          severity: warning
-          team: payments
-        annotations:
-          summary: "{{ $value }} payments stuck in pending state"
-          description: "Много платежей в статусе pending дольше 10 минут. Processor может не работать."
+      # payments_pending_count is not exported by the application.
+      # Do not silently interpret an absent metric as zero pending payments.

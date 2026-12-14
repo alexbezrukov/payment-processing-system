@@ -1,38 +1,11 @@
 // Transactional Kafka Producer - второй уровень защиты, самый сложный.
 //
-// ТЕОРИЯ: Зачем транзакции в Kafka?
-//
-// Рассмотрим паттерн "read-process-write":
-//   Consumer читает из topic A → обрабатывает -> пишет в topic B
-//
-// Без транзакций возможна такая ситуация:
-//   1. Consumer читает payment.created из topic A (offset 100)
-//   2. Обрабатывает: списывает деньги
-//   3. Пишет payment.completed в topic B
-//   4. Пытается закоммитить offset 100 в topic A
-//   5. Consumer падает!
-//   6. Consumer рестартует, читает offset 100 снова
-//   7. Снова списывает деньги - ДВОЙНОЕ СПИСАНИЕ!
-//
-// С транзакциями:
-//   1. BEGIN TRANSACTION
-//   2. Consumer читает offset 100
-//   3. Пишет payment.completed в topic B (в рамках транзакции)
-//   4. Коммитит offset 100 в topic A (в рамках транзакции - это специальная запись)
-//   5. COMMIT TRANSACTION
-//   6. Если упал на шаге 3-4 - ROLLBACK, оба отменяются атомарно
-//   7. Consumer рестартует, читает offset 100 снова (он не был закоммичен)
-//   8. Снова обрабатывает - НО ТЕПЕРЬ ИДЕМПОТЕНТНО (idempotency key в PostgreSQL!)
-//
-// Транзакции Kafka работают между несколькими topic/partition.
-// Consumer с isolation.level=read_committed видит только закоммиченные сообщения.
-//
-// TRANSACTIONAL_ID:
-// В отличие от обычного Producer ID (меняется при рестарте),
-// TransactionalID - это строка которую мы задаём сами.
-// Kafka гарантирует что только один producer с данным TransactionalID активен.
-// Если старый producer упал в середине транзакции - новый может её abort.
-// Это называется "zombie fencing".
+// This is a separate Kafka-only read/process/write example. The payment API
+// and processor do not instantiate this producer. Kafka transactions atomically
+// publish output records and commit input offsets; they do not enlist PostgreSQL
+// or an external gateway. Do not put an unprotected debit inside fn.
+// A transactional.id must be stable for a logical worker across restarts and
+// unique among active workers so a replacement fences an old producer.
 
 package kafka
 
@@ -40,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/confluentinc/confluent-kafka-go/v2/kafka"
 	"go.opentelemetry.io/otel"
@@ -63,7 +37,7 @@ type TransactionalProducerConfig struct {
 
 	// TransactionTimeoutMs - если транзакция не закрыта за это время,
 	// брокер автоматически abort'ит её.
-	// Должно быть > max.poll.interval.ms consumer'а.
+	// Must cover transaction work, stay within the broker limit, and allow timely consumer polling.
 	TransactionTimeoutMs int
 }
 
@@ -92,6 +66,7 @@ func NewTransactionalProducer(cfg TransactionalProducerConfig, logger *zap.Logge
 	configMap := kafka.ConfigMap{
 		"bootstrap.servers":      cfg.Brokers,
 		"transactional.id":       cfg.TransactionalID,
+		"enable.idempotence":     true,
 		"transaction.timeout.ms": cfg.TransactionTimeoutMs,
 		// enable.idempotence автоматически = true с transactional.id
 		"socket.keepalive.enable": true,
@@ -113,10 +88,20 @@ func NewTransactionalProducer(cfg TransactionalProducerConfig, logger *zap.Logge
 	// Регистрирует producer у transaction coordinator брокера.
 	// Если предыдущий producer с таким TransactionalID упал в середине транзакции,
 	// брокер abort'ит старую транзакцию (zombie fencing).
-	if err := p.InitTransactions(context.Background()); err != nil {
+	initCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := p.InitTransactions(initCtx); err != nil {
 		p.Close()
 		return nil, fmt.Errorf("failed to init transactions: %w", err)
 	}
+
+	go func() {
+		for event := range p.Events() {
+			if err, ok := event.(kafka.Error); ok {
+				logger.Error("transactional producer error", zap.Error(err))
+			}
+		}
+	}()
 
 	logger.Info("transactional producer initialized",
 		zap.String("transactional_id", cfg.TransactionalID),
@@ -149,46 +134,45 @@ func (tp *TransactionalProducer) ExecuteTransaction(
 	ctx, span := otel.Tracer("kafka-transactions").Start(ctx, "ExecuteTransaction")
 	defer span.End()
 
-	// Шаг 1: Начать транзакцию
 	if err := tp.producer.BeginTransaction(); err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
+		return fmt.Errorf("begin transaction: %w", err)
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			// Cleanup must still work when the caller's context has expired.
+			abortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := tp.producer.AbortTransaction(abortCtx); err != nil {
+				tp.logger.Error("abort failed; recreate transactional producer", zap.Error(err))
+			}
+		}
+	}()
 
 	txCtx := &TransactionContext{
-		producer: tp.producer,
-		topic:    tp.config.Topic,
-		logger:   tp.logger,
+		producer: tp.producer, topic: tp.config.Topic, logger: tp.logger, ctx: ctx,
 	}
-
-	// Шаг 2: Выполнить пользовательскую функцию
 	if err := fn(txCtx); err != nil {
-		span.RecordError(err)
-		tp.logger.Warn("transaction function failed, aborting", zap.Error(err))
-
-		// Шаг 3a: Abort при ошибке
-		if abortErr := tp.producer.AbortTransaction(ctx); abortErr != nil {
-			tp.logger.Error("failed to abort transaction",
-				zap.Error(abortErr),
-				zap.Error(err),
-			)
-			// Если abort не удался - нужно пересоздать producer
-			// В production здесь бы мы логировали в Sentry и перезапускали сервис
+		return fmt.Errorf("transaction work failed: %w", err)
+	}
+	for {
+		err := tp.producer.CommitTransaction(ctx)
+		if err == nil {
+			committed = true
+			span.SetAttributes(attribute.Bool("transaction.committed", true))
+			return nil
 		}
-		return fmt.Errorf("transaction aborted: %w", err)
+		kerr, ok := err.(kafka.Error)
+		if !ok || !kerr.IsRetriable() || kerr.TxnRequiresAbort() {
+			return fmt.Errorf("commit transaction: %w", err)
+		}
+		// Retry COMMIT on the same transaction, never rerun fn here.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
-
-	// Шаг 3b: Commit если всё хорошо
-	if err := tp.producer.CommitTransaction(ctx); err != nil {
-		span.RecordError(err)
-		tp.logger.Error("failed to commit transaction", zap.Error(err))
-
-		// Пробуем abort
-		_ = tp.producer.AbortTransaction(ctx)
-		return fmt.Errorf("failed to commit transaction: %w", err)
-	}
-
-	span.SetAttributes(attribute.Bool("transaction.committed", true))
-	return nil
 }
 
 // Close освобождает ресурсы.
@@ -205,6 +189,7 @@ type TransactionContext struct {
 	producer *kafka.Producer
 	topic    string
 	logger   *zap.Logger
+	ctx      context.Context
 }
 
 // ProduceEvent добавляет событие в текущую транзакцию.
@@ -236,8 +221,13 @@ func (tc *TransactionContext) ProduceEvent(event domain.PaymentEvent) error {
 	}
 
 	// Ждём подтверждения
-	e := <-deliveryChan
-	m := e.(*kafka.Message)
+	var delivered kafka.Event
+	select {
+	case delivered = <-deliveryChan:
+	case <-tc.ctx.Done():
+		return tc.ctx.Err()
+	}
+	m := delivered.(*kafka.Message)
 	if m.TopicPartition.Error != nil {
 		return fmt.Errorf("transactional produce failed: %w", m.TopicPartition.Error)
 	}

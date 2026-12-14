@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Интерактивный тест exactly-once гарантий.
+# HTTP idempotency smoke checks; these do not prove gateway or crash-recovery guarantees.
 # Запускай после docker compose up.
 
 set -euo pipefail
@@ -18,7 +18,7 @@ NC='\033[0m' # No Color
 log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
 log_success() { echo -e "${GREEN}[OK]${NC} $*"; }
 log_warning() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error()   { echo -e "${RED}[FAIL]${NC} $*"; }
+log_error()   { echo -e "${RED}[FAIL]${NC} $*"; exit 1; }
 
 # ============================================================
 # ТЕСТ 1: Базовое создание платежа
@@ -88,10 +88,10 @@ test_idempotency() {
                 log_error "Запрос 1: ожидали 201, получили $HTTP_CODE"
             fi
         else
-            if [ "$HTTP_CODE" = "200" ] && [ "$ID" = "$PAYMENT_ID" ]; then
-                log_success "Запрос $i: кешированный ответ (200), тот же payment_id=$ID ✓"
+            if [ "$HTTP_CODE" = "201" ] && [ "$ID" = "$PAYMENT_ID" ]; then
+                log_success "Запрос $i: кешированный ответ (201), тот же payment_id=$ID ✓"
             else
-                log_error "Запрос $i: ожидали 200 с payment_id=$PAYMENT_ID, получили $HTTP_CODE id=$ID"
+                log_error "Запрос $i: ожидали 201 с payment_id=$PAYMENT_ID, получили $HTTP_CODE id=$ID"
             fi
         fi
     done
@@ -116,20 +116,21 @@ test_concurrent_idempotency() {
 
     local KEY
     KEY=$(uuidgen)
-    local TMPDIR
-    TMPDIR=$(mktemp -d)
+    local capture_dir
+    capture_dir=$(mktemp -d)
 
+    trap 'rm -rf -- "$capture_dir"' EXIT
     log_info "Отправляем 10 параллельных запросов с ключом $KEY"
 
     # Запускаем 10 запросов параллельно
     for i in {1..10}; do
-        (curl -s -o "$TMPDIR/response_$i.json" \
+        (curl -s -o "$capture_dir/response_$i.json" \
              -w "%{http_code}" \
              -X POST "$API_URL/payments" \
              -H "Content-Type: application/json" \
              -H "Idempotency-Key: $KEY" \
              -d '{"amount": 2500, "currency": "USD", "source": "card_2", "destination": "merchant_2"}' \
-             > "$TMPDIR/code_$i.txt") &
+             > "$capture_dir/code_$i.txt") &
     done
 
     wait
@@ -141,12 +142,12 @@ test_concurrent_idempotency() {
 
     for i in {1..10}; do
         local CODE
-        CODE=$(cat "$TMPDIR/code_$i.txt" 2>/dev/null || echo "0")
+        CODE=$(cat "$capture_dir/code_$i.txt" 2>/dev/null || echo "0")
         case "$CODE" in
-            201) ((CREATED_COUNT++)) ;;
-            200) ((CACHED_COUNT++)) ;;
-            409) ((CACHED_COUNT++)) ;; # Conflict - тоже ok
-            *)   ((ERROR_COUNT++)) ;;
+            201) CREATED_COUNT=$((CREATED_COUNT + 1)) ;;
+            200) CACHED_COUNT=$((CACHED_COUNT + 1)) ;;
+            409) ERROR_COUNT=$((ERROR_COUNT + 1)) ;; # Same payload must replay successfully
+            *)   ERROR_COUNT=$((ERROR_COUNT + 1)) ;;
         esac
     done
 
@@ -163,7 +164,8 @@ test_concurrent_idempotency() {
         log_error "Concurrent test: $COUNT записей в БД, $ERROR_COUNT ошибок"
     fi
 
-    rm -rf "$TMPDIR"
+    rm -rf -- "$capture_dir"
+    trap - EXIT
 }
 
 # ============================================================
@@ -202,12 +204,12 @@ test_show_stats() {
 
     psql "$DB_URL" -c "
 SELECT
-    status,
+    currency, status,
     COUNT(*) as count,
-    SUM(amount) / 100.0 as total_usd,
+    SUM(amount) / 100.0 as total,
     AVG(EXTRACT(EPOCH FROM (processed_at - created_at))) as avg_processing_sec
 FROM payments
-GROUP BY status
+GROUP BY currency, status
 ORDER BY count DESC;
 " 2>/dev/null || log_warning "Не удалось подключиться к БД"
 
@@ -225,7 +227,7 @@ ORDER BY partition;
 main() {
     echo ""
     echo "╔══════════════════════════════════════════╗"
-    echo "║   Exactly-Once Payment System Tests      ║"
+    echo "║   HTTP Idempotency Smoke Checks         ║"
     echo "╚══════════════════════════════════════════╝"
     echo ""
 

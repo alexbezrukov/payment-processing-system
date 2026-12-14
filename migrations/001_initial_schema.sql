@@ -102,9 +102,9 @@ COMMENT ON COLUMN payments.kafka_offset IS 'Kafka offset обработанно�
 --
 -- Зачем отдельная таблица если idempotency_key уже в payments?
 -- 1. Хранит сериализованный HTTP ответ - при повторном запросе
---    возвращаем ровно тот же ответ (включая HTTP статус код).
--- 2. Время жизни (expires_at) - ключи истекают через 24 часа.
---    Это стандартная практика (Stripe, PayPal).
+--    повторяем исходный JSON-ответ (статус HTTP 201 фиксирован в API).
+-- 2. expires_at limits only the response cache. The UNIQUE key in payments
+--    permanently prevents reuse, even if this cache row is deleted.
 -- 3. Быстрая проверка в начале обработки без JOIN с payments.
 CREATE TABLE idempotency_keys (
     -- Сам ключ - UUID или любая строка ≤ 255 символов
@@ -117,12 +117,12 @@ CREATE TABLE idempotency_keys (
 
     -- Сериализованный JSON ответ который мы вернули клиенту.
     -- При повторном запросе с тем же ключом возвращаем этот кеш.
-    -- NULL пока платёж не обработан.
+    -- Written atomically with the new payment, before its transaction commits.
     response        JSONB,
 
     created_at      TIMESTAMPTZ     NOT NULL DEFAULT NOW(),
 
-    -- Ключи живут 24 часа. После этого клиент должен генерировать новый UUID.
+    -- Response cache lives for 24 hours; an existing payment key remains reserved.
     -- Это защищает от бесконечного роста таблицы.
     expires_at      TIMESTAMPTZ     NOT NULL DEFAULT NOW() + INTERVAL '24 hours'
 );
@@ -139,7 +139,7 @@ CREATE TABLE idempotency_keys (
 CREATE INDEX idx_idempotency_keys_expires ON idempotency_keys (expires_at);
 
 COMMENT ON TABLE idempotency_keys IS
-    'Кеш ответов для идемпотентных запросов. Ключи истекают через 24 часа.';
+    'Кеш ответов на 24 часа. Уникальность ключа сохраняется в payments.';
 COMMENT ON COLUMN idempotency_keys.response IS
     'Сериализованный HTTP ответ. При повторном запросе возвращается без повторной обработки.';
 
@@ -169,7 +169,8 @@ CREATE TABLE processed_kafka_offsets (
 
     -- Последний обработанный offset для данного topic+partition.
     -- Не храним все offset'ы - только последний обработанный.
-    -- Это работает потому что Kafka гарантирует порядок внутри partition.
+    -- This is safe only when the application finishes messages in partition order
+    -- and never advances past a failed message.
     offset_value    BIGINT          NOT NULL,
 
     processed_at    TIMESTAMPTZ     NOT NULL DEFAULT NOW(),
@@ -274,7 +275,7 @@ CREATE TRIGGER payments_updated_at
 
 -- wal_level = replica
 --   Уровень WAL (Write-Ahead Log).
---   'replica' нужен для репликации и logical decoding (для CDC/Debezium).
+--   replica supports physical replication; logical decoding needs logical.
 --   'logical' нужен для Outbox Pattern через CDC (Debezium).
 
 -- synchronous_commit = on

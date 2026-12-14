@@ -36,8 +36,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
 	_ "github.com/lib/pq"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
 	"go.uber.org/zap"
 
 	"payment-system/internal/domain"
@@ -49,11 +47,8 @@ var ErrDuplicateIdempotencyKey = errors.New("payment with this idempotency key a
 // ErrPaymentNotFound платёж не найден.
 var ErrPaymentNotFound = errors.New("payment not found")
 
-// ErrOffsetAlreadyProcessed этот Kafka offset уже обработан.
-var ErrOffsetAlreadyProcessed = errors.New("kafka offset already processed")
-
 // Repository - PostgreSQL репозиторий для платежей.
-// Все операции идемпотентны.
+// Unique keys, explicit transitions and atomic result/offset commits protect retries.
 type Repository struct {
 	db     *sqlx.DB
 	logger *zap.Logger
@@ -92,103 +87,6 @@ func NewRepository(dsn string, logger *zap.Logger) (*Repository, error) {
 	return &Repository{db: db, logger: logger}, nil
 }
 
-// СОЗДАНИЕ ПЛАТЕЖА
-
-// CreatePaymentIdempotent создаёт платёж с проверкой idempotency key.
-//
-// Атомарная операция:
-//  1. Проверяем есть ли уже такой idempotency_key
-//  2. Если есть - возвращаем ErrDuplicateIdempotencyKey
-//  3. Если нет - INSERT платежа И idempotency_key в одной транзакции
-//
-// Используем PostgreSQL транзакцию для атомарности.
-// Любой сбой между шагами = автоматический rollback.
-//
-// ПОЧЕМУ ON CONFLICT DO NOTHING А НЕ SELECT + INSERT?
-//
-// Anti-pattern (race condition!):
-//  1. Проверяем: SELECT * FROM idempotency_keys WHERE key = $1
-//  2. Не нашли -> делаем INSERT платежа
-//  3. Между шагами 1 и 2 другой запрос вставил тот же ключ
-//  4. INSERT платежа проходит дважды -> дублирование!
-//
-// Correct pattern (атомарный):
-//
-//	INSERT INTO idempotency_keys ... ON CONFLICT (key) DO NOTHING RETURNING *
-//	Если RETURNING не вернул строку - конфликт, дубликат.
-// func (r *Repository) CreatePaymentIdempotent(ctx context.Context, payment domain.Payment) error {
-// 	ctx, span := otel.Tracer("postgres").Start(ctx, "CreatePaymentIdempotent")
-// 	defer span.End()
-
-// 	span.SetAttributes(
-// 		attribute.String("payment.id", payment.ID.String()),
-// 		attribute.String("idempotency.key", payment.IdempotencyKey),
-// 	)
-
-// 	// Сериализуем metadata для JSONB поля
-// 	metadataJSON, err := json.Marshal(payment.Metadata)
-// 	if err != nil {
-// 		metadataJSON = []byte("{}")
-// 	}
-
-// 	// Используем транзакцию для атомарности INSERT в обе таблицы
-// 	return r.withTransaction(ctx, func(tx *sqlx.Tx) error {
-
-// 		// Шаг 1: Атомарная вставка idempotency key.
-// 		// ON CONFLICT DO NOTHING - если ключ уже есть, не делаем ничего.
-// 		// RETURNING id - если строка вставлена, вернёт ID. Если конфликт - не вернёт ничего.
-// 		var existingID *uuid.UUID
-// 		err := tx.QueryRowContext(ctx, `
-// 			INSERT INTO idempotency_keys (key, payment_id, status, response, expires_at)
-// 			VALUES ($1, $2, $3, $4, NOW() + INTERVAL '24 hours')
-// 			ON CONFLICT (key) DO NOTHING
-// 			RETURNING payment_id
-// 		`, payment.IdempotencyKey, payment.ID, domain.StatusPending, nil).Scan(&existingID)
-
-// 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-// 			return fmt.Errorf("failed to insert idempotency key: %w", err)
-// 		}
-
-// 		// Если строка не вставлена - конфликт, ключ уже существует
-// 		if existingID == nil {
-// 			span.SetAttributes(attribute.Bool("duplicate", true))
-// 			return ErrDuplicateIdempotencyKey
-// 		}
-
-// 		// Шаг 2: Вставка платежа
-// 		_, err = tx.ExecContext(ctx, `
-// 			INSERT INTO payments (
-// 				id, idempotency_key, amount, currency, source, destination,
-// 				status, metadata, kafka_topic, kafka_partition, kafka_offset,
-// 				created_at, updated_at
-// 			) VALUES (
-// 				$1, $2, $3, $4, $5, $6,
-// 				$7, $8::jsonb, $9, $10, $11,
-// 				$12, $13
-// 			)
-// 		`,
-// 			payment.ID,
-// 			payment.IdempotencyKey,
-// 			int64(payment.Amount),
-// 			string(payment.Currency),
-// 			payment.Source,
-// 			payment.Destination,
-// 			string(payment.Status),
-// 			metadataJSON,
-// 			payment.KafkaTopic,
-// 			payment.KafkaPartition,
-// 			payment.KafkaOffset,
-// 			payment.CreatedAt,
-// 			payment.UpdatedAt,
-// 		)
-// 		if err != nil {
-// 			return fmt.Errorf("failed to insert payment: %w", err)
-// 		}
-
-// 		return nil
-// 	})
-// }
-
 // ОБНОВЛЕНИЕ СТАТУСА
 
 // UpdatePaymentStatus обновляет статус платежа.
@@ -211,203 +109,119 @@ func (r *Repository) UpdatePaymentStatus(
 	fromStatus, toStatus domain.PaymentStatus,
 	errorMessage *string,
 ) error {
-	ctx, span := otel.Tracer("postgres").Start(ctx, "UpdatePaymentStatus")
-	defer span.End()
+	if !((fromStatus == domain.StatusPending && toStatus == domain.StatusProcessing) ||
+		(fromStatus == domain.StatusProcessing && (toStatus == domain.StatusCompleted || toStatus == domain.StatusFailed))) {
+		return errors.New("invalid payment status transition")
+	}
+	return r.withTransaction(ctx, func(tx *sqlx.Tx) error {
+		result, err := tx.ExecContext(ctx, `
+			UPDATE payments
+			SET status = $1, error_message = $2,
+				processed_at = CASE WHEN $1 IN ('completed', 'failed') THEN NOW() ELSE processed_at END
+			WHERE id = $3 AND status = $4
+		`, toStatus, errorMessage, paymentID, fromStatus)
+		if err != nil {
+			return fmt.Errorf("update payment status: %w", err)
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count == 0 {
+			return fmt.Errorf("payment %s is missing or is no longer %s", paymentID, fromStatus)
+		}
+		_, err = tx.ExecContext(ctx, `
+			UPDATE idempotency_keys SET status = $1 WHERE payment_id = $2
+		`, toStatus, paymentID)
+		return err
+	})
+}
 
-	now := time.Now().UTC()
-
-	result, err := r.db.ExecContext(ctx, `
-		UPDATE payments
-		SET
-			status = $1,
-			error_message = $2,
-			processed_at = CASE
-				WHEN $3 IN ('completed', 'failed')
-				THEN $4
-				ELSE processed_at
-			END,
-			updated_at = $4
-		WHERE id = $5
-		  AND status = $6
-	`, toStatus,
-		errorMessage,
-		toStatus,
-		now,
-		paymentID,
-		fromStatus)
-
-	if err != nil {
-		return fmt.Errorf("failed to update payment status: %w", err)
+// ProcessPaymentWithOffset commits a FINAL payment result and its Kafka offset
+// together. Merely starting a gateway call must never mark a message processed.
+// Calls for one partition must finish in offset order.
+func (r *Repository) ProcessPaymentWithOffset(ctx context.Context, payment domain.Payment) error {
+	if payment.Status != domain.StatusCompleted && payment.Status != domain.StatusFailed {
+		return errors.New("only a final payment result can advance the processed offset")
+	}
+	if payment.KafkaTopic == "" || payment.KafkaPartition < 0 || payment.KafkaOffset < 0 {
+		return errors.New("invalid Kafka position")
 	}
 
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %w", err)
-	}
+	return r.withTransaction(ctx, func(tx *sqlx.Tx) error {
+		// Create a lockable row even for the first message in a partition.
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO processed_kafka_offsets (topic, partition, offset_value)
+			VALUES ($1, $2, -1)
+			ON CONFLICT (topic, partition) DO NOTHING
+		`, payment.KafkaTopic, payment.KafkaPartition)
+		if err != nil {
+			return fmt.Errorf("initialize offset: %w", err)
+		}
 
-	if rowsAffected == 0 {
-		// Два варианта:
-		// 1. Платёж не найден
-		// 2. Статус уже изменился (concurrent update)
-		// Разбираемся - ищем платёж
+		var lastOffset int64
+		err = tx.QueryRowContext(ctx, `
+			SELECT offset_value FROM processed_kafka_offsets
+			WHERE topic = $1 AND partition = $2
+			FOR UPDATE
+		`, payment.KafkaTopic, payment.KafkaPartition).Scan(&lastOffset)
+		if err != nil {
+			return fmt.Errorf("lock offset: %w", err)
+		}
 		var currentStatus domain.PaymentStatus
-		err := r.db.QueryRowContext(ctx,
-			"SELECT status FROM payments WHERE id = $1", paymentID,
-		).Scan(&currentStatus)
-
+		err = tx.QueryRowContext(ctx, `
+			SELECT status FROM payments WHERE id = $1 AND idempotency_key = $2
+			FOR UPDATE
+		`, payment.ID, payment.IdempotencyKey).Scan(&currentStatus)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrPaymentNotFound
 		}
 		if err != nil {
-			return fmt.Errorf("failed to check payment: %w", err)
+			return fmt.Errorf("lock payment: %w", err)
 		}
 
-		// Платёж найден но статус другой
-		r.logger.Warn("payment status conflict",
-			zap.String("payment_id", paymentID.String()),
-			zap.String("expected", string(fromStatus)),
-			zap.String("actual", string(currentStatus)),
-			zap.String("target", string(toStatus)),
-		)
-		// Если статус уже тот что нам нужен - всё ок (идемпотентно)
-		if currentStatus == toStatus {
-			return nil
+		switch currentStatus {
+		case domain.StatusProcessing:
+			_, err = tx.ExecContext(ctx, `
+				UPDATE payments
+				SET status = $1, error_message = $2, processed_at = NOW(),
+					kafka_topic = $3, kafka_partition = $4, kafka_offset = $5
+				WHERE id = $6
+			`, payment.Status, payment.ErrorMessage, payment.KafkaTopic,
+				payment.KafkaPartition, payment.KafkaOffset, payment.ID)
+			if err != nil {
+				return fmt.Errorf("save final payment result: %w", err)
+			}
+		case domain.StatusCompleted, domain.StatusFailed:
+			// An outbox replay may have a NEW offset. Keep the existing result.
+			if currentStatus != payment.Status {
+				return fmt.Errorf("payment is already %s", currentStatus)
+			}
+			if payment.KafkaOffset <= lastOffset {
+				return nil
+			}
+		default:
+			return fmt.Errorf("cannot finish payment in state %s", currentStatus)
 		}
-		return fmt.Errorf("payment status is %s, expected %s", currentStatus, fromStatus)
-	}
-
-	// Обновляем idempotency key с финальным статусом
-	_, err = r.db.ExecContext(ctx, `
-		UPDATE idempotency_keys
-		SET status = $1
-		WHERE payment_id = $2
-	`, toStatus, paymentID)
-	if err != nil {
-		r.logger.Warn("failed to update idempotency key status",
-			zap.Error(err),
-			zap.String("payment_id", paymentID.String()),
-		)
-		// Не возвращаем ошибку - это некритично
-	}
-
-	return nil
-}
-
-// RecordProcessedOffset записывает обработанный Kafka offset В ТОЙ ЖЕ транзакции
-// что и платёж. Это КЛЮЧ к exactly-once в PostgreSQL стороне.
-//
-// Проблема без этого:
-//  1. Обрабатываем сообщение -> INSERT payment
-//  2. Kafka consumer падает до коммита offset
-//  3. Kafka снова присылает это сообщение
-//  4. Идемпотентность по idempotency_key защищает - хорошо
-//     НО: если сообщение не имеет idempotency_key (внутренние события) - дублирование!
-//
-// Решение: записываем partition+offset вместе с платежом.
-// При рестарте - проверяем не обрабатывали ли мы уже этот offset.
-//
-// Это называется "storing offsets in the same database as the data" -
-// классический паттерн для exactly-once без Kafka транзакций.
-func (r *Repository) ProcessPaymentWithOffset(
-	ctx context.Context,
-	payment domain.Payment,
-) error {
-	ctx, span := otel.Tracer("postgres").Start(ctx, "ProcessPaymentWithOffset")
-	defer span.End()
-
-	return r.withTransaction(ctx, func(tx *sqlx.Tx) error {
-
-		// Шаг 1: Проверяем не обрабатывали ли уже этот offset
-		var exists bool
-		err := tx.QueryRowContext(ctx, `
-			SELECT EXISTS(
-				SELECT 1 FROM processed_kafka_offsets
-				WHERE topic = $1 AND partition = $2 AND offset_value = $3
-			)
-		`, payment.KafkaTopic, payment.KafkaPartition, payment.KafkaOffset).Scan(&exists)
-
-		if err != nil {
-			return fmt.Errorf("failed to check processed offset: %w", err)
-		}
-
-		if exists {
-			span.SetAttributes(attribute.Bool("already_processed", true))
-			r.logger.Info("offset already processed, skipping",
-				zap.String("topic", payment.KafkaTopic),
-				zap.Int32("partition", payment.KafkaPartition),
-				zap.Int64("offset", payment.KafkaOffset),
-			)
-			return nil // Идемпотентно - просто пропускаем
-		}
-
-		// Шаг 2: INSERT платёж с idempotency check
-		metadataJSON, _ := json.Marshal(payment.Metadata)
-
-		r.logger.Info("before insert",
-			zap.String("topic", payment.KafkaTopic),
-			zap.Int32("partition", payment.KafkaPartition),
-			zap.Int64("offset", payment.KafkaOffset),
-		)
 
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO payments (
-				id,
-				idempotency_key,
-				amount,
-				currency,
-				source,
-				destination,
-				status,
-				metadata,
-				kafka_topic,
-				kafka_partition,
-				kafka_offset,
-				created_at,
-				updated_at
-			)
-			VALUES (
-							$1, $2, $3, $4, $5, $6,
-							$7, $8::jsonb, $9, $10,
-							$11, $12, $13
-			)
-			ON CONFLICT (idempotency_key)
-			DO UPDATE SET
-							kafka_topic = COALESCE(payments.kafka_topic, EXCLUDED.kafka_topic),
-							kafka_partition = COALESCE(payments.kafka_partition, EXCLUDED.kafka_partition),
-							kafka_offset = COALESCE(payments.kafka_offset, EXCLUDED.kafka_offset),
-							updated_at = NOW()
-		`,
-			payment.ID, payment.IdempotencyKey,
-			int64(payment.Amount), string(payment.Currency),
-			payment.Source, payment.Destination,
-			string(payment.Status), metadataJSON,
-			payment.KafkaTopic, payment.KafkaPartition, payment.KafkaOffset,
-			payment.CreatedAt, payment.UpdatedAt,
-		)
+			UPDATE idempotency_keys SET status = $1 WHERE payment_id = $2
+		`, payment.Status, payment.ID)
 		if err != nil {
-			return fmt.Errorf("failed to upsert payment: %w", err)
+			return fmt.Errorf("save idempotency status: %w", err)
 		}
 
-		// Шаг 3: Записываем обработанный offset В ТОЙ ЖЕ транзакции.
-		// Если транзакция откатится - offset тоже не запишется.
-		// Это гарантирует что "offset обработан" и "платёж записан" атомарно.
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO processed_kafka_offsets (topic, partition, offset_value, processed_at)
-			VALUES ($1, $2, $3, NOW())
-			ON CONFLICT (topic, partition) DO UPDATE
-				SET offset_value = EXCLUDED.offset_value,
-					processed_at = EXCLUDED.processed_at
+			UPDATE processed_kafka_offsets
+			SET offset_value = $3, processed_at = NOW()
+			WHERE topic = $1 AND partition = $2 AND offset_value < $3
 		`, payment.KafkaTopic, payment.KafkaPartition, payment.KafkaOffset)
-		if err != nil {
-			return fmt.Errorf("failed to record processed offset: %w", err)
-		}
-
-		return nil
+		return err
 	})
 }
 
 // GetLastProcessedOffset возвращает последний обработанный offset для partition.
-// Используется при старте consumer для восстановления позиции.
+// Available for diagnostics; the consumer itself restarts from Kafka commits.
 func (r *Repository) GetLastProcessedOffset(ctx context.Context, topic string, partition int32) (int64, error) {
 	var offset int64
 	err := r.db.QueryRowContext(ctx, `
@@ -424,7 +238,7 @@ func (r *Repository) GetLastProcessedOffset(ctx context.Context, topic string, p
 // IDEMPOTENCY CACHE
 
 // GetIdempotencyRecord возвращает закешированный ответ для idempotency key.
-// Nil означает что ключ не найден (новый запрос).
+// Nil means the response cache is missing or expired; payments may still reserve the key.
 func (r *Repository) GetIdempotencyRecord(ctx context.Context, key string) (*domain.IdempotencyRecord, error) {
 	var record domain.IdempotencyRecord
 	err := r.db.QueryRowContext(ctx, `
@@ -444,17 +258,6 @@ func (r *Repository) GetIdempotencyRecord(ctx context.Context, key string) (*dom
 	}
 
 	return &record, nil
-}
-
-// UpdateIdempotencyResponse обновляет закешированный ответ после обработки.
-// Записываем финальный HTTP ответ чтобы вернуть при ретрае.
-func (r *Repository) UpdateIdempotencyResponse(ctx context.Context, key string, status domain.PaymentStatus, response []byte) error {
-	_, err := r.db.ExecContext(ctx, `
-		UPDATE idempotency_keys
-		SET status = $1, response = $2
-		WHERE key = $3
-	`, status, response, key)
-	return err
 }
 
 // ВСПОМОГАТЕЛЬНЫЕ МЕТОДЫ
@@ -507,7 +310,8 @@ func (r *Repository) GetPayment(ctx context.Context, id uuid.UUID) (*domain.Paym
 
 	err := r.db.QueryRowContext(ctx, `
 		SELECT id, idempotency_key, amount, currency, source, destination,
-			status, metadata, kafka_topic, kafka_partition, kafka_offset,
+			status, metadata, COALESCE(kafka_topic, ''),
+			COALESCE(kafka_partition, 0), COALESCE(kafka_offset, 0),
 			error_message, created_at, updated_at, processed_at
 		FROM payments WHERE id = $1
 	`, id).Scan(
@@ -528,7 +332,23 @@ func (r *Repository) GetPayment(ctx context.Context, id uuid.UUID) (*domain.Paym
 		p.ErrorMessage = &errorMsg.String
 	}
 
-	_ = json.Unmarshal(metadataJSON, &p.Metadata)
+	if err := json.Unmarshal(metadataJSON, &p.Metadata); err != nil {
+		return nil, fmt.Errorf("decode payment metadata: %w", err)
+	}
 
 	return &p, nil
+}
+
+// GetPaymentByIdempotencyKey uses the permanent UNIQUE key on payments.
+// Expiring the response cache does not make an old payment key reusable.
+func (r *Repository) GetPaymentByIdempotencyKey(ctx context.Context, key string) (*domain.Payment, error) {
+	var id uuid.UUID
+	err := r.db.QueryRowContext(ctx, "SELECT id FROM payments WHERE idempotency_key = $1", key).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrPaymentNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return r.GetPayment(ctx, id)
 }
