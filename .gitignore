@@ -1,4 +1,4 @@
-# Binaries
+# Исполняемые файлы и библиотеки
 *.exe
 *.exe~
 *.dll
@@ -7,46 +7,46 @@
 *.test
 *.out
 
-# Go build artifacts
+# Результаты сборки Go
 bin/
 dist/
 build/
 
-# Go workspace
+# Рабочее пространство Go
 go.work
 go.work.sum
 
 
-# Dependency directories
+# Каталоги зависимостей
 vendor/
 
-# Coverage reports
+# Отчёты о покрытии кода
 coverage.out
 *.coverprofile
 
-# IDE / Editor
+# Настройки среды разработки и редактора
 .vscode/
 .idea/
 *.swp
 *.swo
 
-# OS files
+# Служебные файлы операционной системы
 .DS_Store
 Thumbs.db
 
-# Environment variables
+# Переменные окружения
 .env
 .env.*
 !.env.example
 
-# Logs
+# Журналы
 *.log
 
-# Temporary files
+# Временные файлы
 tmp/
 temp/
 
-# Generated files
+# Сгенерированные файлы
 *.generated.go
 
 # JetBrains

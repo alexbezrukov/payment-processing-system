@@ -1,6 +1,6 @@
 // PostgreSQL Repository с идемпотентной записью платежей.
 //
-// ТЕОРИЯ: Idempotency Keys
+// ТЕОРИЯ: КЛЮЧИ ИДЕМПОТЕНТНОСТИ
 //
 // Idempotency key - это уникальный ключ который клиент генерирует
 // один раз и повторяет при каждом ретрае.
@@ -15,7 +15,8 @@
 //
 // КРИТИЧЕСКИ ВАЖНО: запись idempotency key и платежа должна быть
 // АТОМАРНОЙ (в одной PostgreSQL транзакции).
-// Иначе: записали платёж, но не записали ключ -> при ретрае дубликат.
+// Уникальный ключ в payments запрещает второй платёж, а общая транзакция
+// дополнительно гарантирует, что исходный ответ и событие outbox тоже сохранены.
 //
 // СХЕМА ТАБЛИЦ:
 //   payments - основные данные платежей
@@ -48,7 +49,7 @@ var ErrDuplicateIdempotencyKey = errors.New("payment with this idempotency key a
 var ErrPaymentNotFound = errors.New("payment not found")
 
 // Repository - PostgreSQL репозиторий для платежей.
-// Unique keys, explicit transitions and atomic result/offset commits protect retries.
+// Уникальные ключи, явные переходы статусов и совместная запись результата с offset защищают от повторов.
 type Repository struct {
 	db     *sqlx.DB
 	logger *zap.Logger
@@ -62,11 +63,11 @@ func NewRepository(dsn string, logger *zap.Logger) (*Repository, error) {
 		return nil, fmt.Errorf("failed to connect to postgres: %w", err)
 	}
 
-	// Настройки connection pool.
-	// В production настраивай под нагрузку.
+	// Настройки пула соединений.
+	// В рабочей среде настраивай под нагрузку.
 	//
 	// MaxOpenConns - максимальное количество открытых соединений.
-	//   Каждое соединение = ~5MB RAM в PostgreSQL.
+	//   Соединения потребляют память PostgreSQL; расход зависит от выполняемых запросов.
 	//   Типично: 10-25 для небольших сервисов.
 	//   Больше не значит быстрее - PostgreSQL имеет свои ограничения.
 	db.SetMaxOpenConns(25)
@@ -78,7 +79,7 @@ func NewRepository(dsn string, logger *zap.Logger) (*Repository, error) {
 
 	// ConnMaxLifetime - максимальное время жизни соединения.
 	//   После этого соединение закрывается и открывается новое.
-	//   Нужно для работы с load balancer'ами и обновлением SSL сертификатов.
+	//   Нужно для работы с балансировщиками нагрузки и обновления сертификатов SSL.
 	db.SetConnMaxLifetime(5 * time.Minute)
 
 	// ConnMaxIdleTime - максимальное время простоя соединения.
@@ -102,7 +103,7 @@ func NewRepository(dsn string, logger *zap.Logger) (*Repository, error) {
 //
 // Альтернатива: пессимистичная блокировка (SELECT FOR UPDATE).
 // Блокирует строку до конца транзакции - безопасно но медленнее.
-// Для высокочастотных обновлений предпочтительна оптимистичная.
+// Выбор блокировки зависит от операции и ожидаемой конкуренции.
 func (r *Repository) UpdatePaymentStatus(
 	ctx context.Context,
 	paymentID uuid.UUID,
@@ -137,9 +138,9 @@ func (r *Repository) UpdatePaymentStatus(
 	})
 }
 
-// ProcessPaymentWithOffset commits a FINAL payment result and its Kafka offset
-// together. Merely starting a gateway call must never mark a message processed.
-// Calls for one partition must finish in offset order.
+// ProcessPaymentWithOffset сохраняет окончательный результат платежа и его Kafka offset
+// в одной транзакции. Начало вызова шлюза ещё не означает, что сообщение обработано.
+// Обработка сообщений одной партиции должна завершаться в порядке их offsets.
 func (r *Repository) ProcessPaymentWithOffset(ctx context.Context, payment domain.Payment) error {
 	if payment.Status != domain.StatusCompleted && payment.Status != domain.StatusFailed {
 		return errors.New("only a final payment result can advance the processed offset")
@@ -149,7 +150,7 @@ func (r *Repository) ProcessPaymentWithOffset(ctx context.Context, payment domai
 	}
 
 	return r.withTransaction(ctx, func(tx *sqlx.Tx) error {
-		// Create a lockable row even for the first message in a partition.
+		// Создаём строку для блокировки, даже если это первое сообщение в партиции.
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO processed_kafka_offsets (topic, partition, offset_value)
 			VALUES ($1, $2, -1)
@@ -193,7 +194,7 @@ func (r *Repository) ProcessPaymentWithOffset(ctx context.Context, payment domai
 				return fmt.Errorf("save final payment result: %w", err)
 			}
 		case domain.StatusCompleted, domain.StatusFailed:
-			// An outbox replay may have a NEW offset. Keep the existing result.
+			// Повторная публикация из outbox может иметь новый offset. Сохраняем прежний результат платежа.
 			if currentStatus != payment.Status {
 				return fmt.Errorf("payment is already %s", currentStatus)
 			}
@@ -221,7 +222,7 @@ func (r *Repository) ProcessPaymentWithOffset(ctx context.Context, payment domai
 }
 
 // GetLastProcessedOffset возвращает последний обработанный offset для partition.
-// Available for diagnostics; the consumer itself restarts from Kafka commits.
+// Метод доступен для диагностики; сам consumer после перезапуска использует подтверждённую позицию Kafka.
 func (r *Repository) GetLastProcessedOffset(ctx context.Context, topic string, partition int32) (int64, error) {
 	var offset int64
 	err := r.db.QueryRowContext(ctx, `
@@ -235,10 +236,10 @@ func (r *Repository) GetLastProcessedOffset(ctx context.Context, topic string, p
 	return offset, err
 }
 
-// IDEMPOTENCY CACHE
+// КЕШ ИДЕМПОТЕНТНЫХ ОТВЕТОВ
 
 // GetIdempotencyRecord возвращает закешированный ответ для idempotency key.
-// Nil means the response cache is missing or expired; payments may still reserve the key.
+// nil означает, что кеш отсутствует или истёк; ключ при этом может оставаться занятым в payments.
 func (r *Repository) GetIdempotencyRecord(ctx context.Context, key string) (*domain.IdempotencyRecord, error) {
 	var record domain.IdempotencyRecord
 	err := r.db.QueryRowContext(ctx, `
@@ -262,18 +263,18 @@ func (r *Repository) GetIdempotencyRecord(ctx context.Context, key string) (*dom
 
 // ВСПОМОГАТЕЛЬНЫЕ МЕТОДЫ
 
-// DB возвращает raw *sqlx.DB - используется в тестах.
+// DB возвращает прямой доступ к *sqlx.DB; используется для настройки пула и в тестах.
 func (r *Repository) DB() *sqlx.DB {
 	return r.db
 }
 
 // withTransaction выполняет функцию в PostgreSQL транзакции.
-// Автоматически rollback при ошибке, commit при успехе.
+// При ошибке откатывает транзакцию, при успехе фиксирует её.
 func (r *Repository) withTransaction(ctx context.Context, fn func(tx *sqlx.Tx) error) error {
 	tx, err := r.db.BeginTxx(ctx, &sql.TxOptions{
-		// Isolation level для exactly-once:
-		// READ COMMITTED - стандартный уровень, безопасен с нашими ON CONFLICT.
-		// Если нужно предотвратить phantom reads - использовать REPEATABLE READ.
+		// Уровень изоляции транзакции:
+		// READ COMMITTED достаточно вместе с уникальными ограничениями и явными блокировками строк.
+		// В PostgreSQL REPEATABLE READ дополнительно предотвращает фантомные чтения.
 		// SERIALIZABLE - максимальные гарантии но наибольшие накладные расходы.
 		Isolation: sql.LevelReadCommitted,
 	})
@@ -284,7 +285,7 @@ func (r *Repository) withTransaction(ctx context.Context, fn func(tx *sqlx.Tx) e
 	defer func() {
 		if p := recover(); p != nil {
 			_ = tx.Rollback()
-			panic(p) // Перебрасываем panic после rollback
+			panic(p) // Повторно вызываем panic после отката транзакции.
 		}
 	}()
 
@@ -339,8 +340,8 @@ func (r *Repository) GetPayment(ctx context.Context, id uuid.UUID) (*domain.Paym
 	return &p, nil
 }
 
-// GetPaymentByIdempotencyKey uses the permanent UNIQUE key on payments.
-// Expiring the response cache does not make an old payment key reusable.
+// GetPaymentByIdempotencyKey ищет платёж по постоянному уникальному ключу в payments.
+// Истечение кеша ответа не разрешает повторно использовать ключ для нового платежа.
 func (r *Repository) GetPaymentByIdempotencyKey(ctx context.Context, key string) (*domain.Payment, error) {
 	var id uuid.UUID
 	err := r.db.QueryRowContext(ctx, "SELECT id FROM payments WHERE idempotency_key = $1", key).Scan(&id)

@@ -113,7 +113,7 @@ kafka-offsets: ## Показать offsets всех топиков
 		--bootstrap-server localhost:29092 \
 		--list 2>/dev/null
 
-# DATABASE
+# БАЗА ДАННЫХ
 
 migrate: ## Применить начальную схему к пустой БД и дополнительные индексы
 	@schema_exists=$$(psql "$(DB_URL)" -v ON_ERROR_STOP=1 -Atc "SELECT to_regclass('public.payments') IS NOT NULL") || exit $$?; \
@@ -129,7 +129,7 @@ db-shell: ## Открыть psql консоль
 
 db-stats: ## Статистика платежей в БД
 	@psql "$(DB_URL)" -v ON_ERROR_STOP=1 \
-		-c "SELECT currency, status, COUNT(*) as count, SUM(amount)/100.0 as total FROM payments GROUP BY currency, status ORDER BY count DESC;" \
+		-c "SELECT currency, status, COUNT(*) as count, SUM(amount)/100.0 as total_rub FROM payments GROUP BY currency, status ORDER BY count DESC;" \
 		-c "SELECT 'Idempotency keys' as metric, COUNT(*) as count FROM idempotency_keys UNION ALL SELECT 'Processed Kafka offsets', COUNT(*) FROM processed_kafka_offsets UNION ALL SELECT 'Outbox pending', COUNT(*) FROM outbox_events WHERE status = 'pending';"
 
 db-reset: ## Очистить все данные (осторожно!)
@@ -163,7 +163,7 @@ run-processor: ## Запустить Payment Processor
 
 # ТЕСТЫ
 
-test: ## Unit тесты (без инфраструктуры)
+test: ## Модульные тесты (без инфраструктуры)
 	@echo "$(YELLOW)Running unit tests...$(NC)"
 	go test ./internal/domain/... -v -race
 
@@ -183,7 +183,7 @@ test-exactly-once: ## Тест exactly-once гарантий (bash скрипт)
 	DATABASE_URL=$(DB_URL) \
 	./scripts/test_exactly_once.sh
 
-# НАГРУЗОЧНЫЙ ТЕСТ
+# НАГРУЗОЧНАЯ ПРОВЕРКА
 
 load-test:
 	@echo "$(YELLOW)Sending 10000 payments...$(NC)"
@@ -194,7 +194,7 @@ load-test:
 			-X POST http://localhost:8080/payments \
 			-H "Content-Type: application/json" \
 			-H "Idempotency-Key: $$(uuidgen)" \
-			-d "{\"amount\": $$((RANDOM % 10000 + 100)), \"currency\": \"USD\", \"source\": \"card_{}\", \"destination\": \"merchant_$$((RANDOM % 10))\"}" \
+			-d "{\"amount\": $$((RANDOM % 10000 + 100)), \"currency\": \"RUB\", \"source\": \"card_{}\", \"destination\": \"merchant_$$((RANDOM % 10))\"}" \
 	'
 
 	@echo "$(GREEN)Done!$(NC)"
@@ -229,14 +229,14 @@ demo: ## Полная демонстрация exactly-once
 	R1=$$(curl -s -X POST http://localhost:8080/payments \
 		-H "Content-Type: application/json" \
 		-H "Idempotency-Key: $$KEY" \
-		-d '{"amount":9900,"currency":"USD","source":"card_visa","destination":"merchant_coffee"}'); \
+		-d '{"amount":9900,"currency":"RUB","source":"card_visa","destination":"merchant_coffee"}'); \
 	echo "  Response 1: $$R1"; \
 	echo ""; \
 	echo "$(YELLOW)Step 2:$(NC) Повторяем ТОТЖЕ запрос (ретрай клиента)..."; \
 	R2=$$(curl -s -X POST http://localhost:8080/payments \
 		-H "Content-Type: application/json" \
 		-H "Idempotency-Key: $$KEY" \
-		-d '{"amount":9900,"currency":"USD","source":"card_visa","destination":"merchant_coffee"}'); \
+		-d '{"amount":9900,"currency":"RUB","source":"card_visa","destination":"merchant_coffee"}'); \
 	echo "  Response 2: $$R2"; \
 	echo ""; \
 	ID1=$$(echo $$R1 | python3 -c "import sys,json;print(json.load(sys.stdin).get('id','?'))" 2>/dev/null); \

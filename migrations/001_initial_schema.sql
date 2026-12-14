@@ -1,4 +1,4 @@
--- Схема базы данных для exactly-once payment processing.
+-- Схема БД для идемпотентной обработки платежей.
 
 -- Расширения PostgreSQL
 -- uuid-ossp: генерация UUID в PostgreSQL
@@ -6,23 +6,23 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 -- pg_stat_statements: мониторинг медленных запросов
 CREATE EXTENSION IF NOT EXISTS "pg_stat_statements";
 
--- PAYMENTS
+-- ПЛАТЕЖИ
 
 -- Основная таблица платежей.
 --
 -- Дизайн-решения:
 -- 1. id = UUID v4, генерируется в Go (не SERIAL).
---    Преимущества: знаем ID до INSERT, безопасно в distributed systems.
+--    Преимущества: знаем ID до INSERT, удобно для распределённых систем.
 --    Недостатки: случайный UUID -> фрагментация B-tree индекса.
 --    Альтернатива: UUID v7 (time-ordered) - лучше для индексов.
 --
--- 2. amount = BIGINT в центах, не DECIMAL.
---    Всегда храни деньги как integer (наименьшие единицы валюты).
+-- 2. amount = BIGINT: сумма хранится в целых копейках.
+--    Один рубль равен 100 копейкам; дробная арифметика для хранения суммы не нужна.
 --
 -- 3. metadata = JSONB, не JSON.
 --    JSONB хранится в бинарном формате -> быстрее поиск.
 --    JSON хранится как текст -> медленнее.
---    Для произвольных данных (order_id, user_id, etc.) - JSONB.
+--    Подходит для дополнительных данных, например order_id или user_id.
 --
 -- 4. kafka_partition + kafka_offset - для exactly-once tracking.
 --    Вместе с таблицей processed_kafka_offsets обеспечивает
@@ -34,17 +34,17 @@ CREATE TABLE payments (
     -- UNIQUE INDEX обеспечивает что ON CONFLICT DO NOTHING работает атомарно.
     idempotency_key     VARCHAR(255) NOT NULL,
 
-    -- amount в наименьших единицах валюты (центы для USD).
-    -- 1000 = $10.00
+    -- amount — сумма в копейках.
+    -- 1000 копеек = 10 рублей.
     amount              BIGINT      NOT NULL CHECK (amount > 0),
 
-    -- currency = ISO 4217 код (USD, EUR, RUB)
-    currency            CHAR(3)     NOT NULL,
+    -- currency — код RUB по ISO 4217: в примере используются только рубли.
+    currency            CHAR(3)     NOT NULL CHECK (currency = 'RUB'),
 
     source              VARCHAR(255) NOT NULL,
     destination         VARCHAR(255) NOT NULL CHECK (destination != source),
 
-    -- status = enum через CHECK constraint.
+    -- status = enum через ограничение CHECK.
     -- PostgreSQL ENUM тоже вариант, но CHECK проще изменить без ALTER TYPE.
     status              VARCHAR(20) NOT NULL
                         DEFAULT 'pending'
@@ -72,7 +72,7 @@ CREATE TABLE payments (
 -- Основной поиск по ID - PRIMARY KEY уже создаёт индекс.
 
 -- Поиск по статусу для мониторинга и обработки pending платежей.
--- Partial index: только не завершённые - не индексируем миллионы completed.
+-- Частичный индекс: только не завершённые - не индексируем миллионы completed.
 -- Это значительно уменьшает размер индекса.
 CREATE INDEX idx_payments_status ON payments (status)
     WHERE status IN ('pending', 'processing');
@@ -92,20 +92,21 @@ CREATE INDEX idx_payments_kafka ON payments (kafka_topic, kafka_partition, kafka
 
 -- Комментарии к таблице и колонкам (появятся в pg_description)
 COMMENT ON TABLE payments IS 'Основная таблица платежей с поддержкой exactly-once обработки';
-COMMENT ON COLUMN payments.amount IS 'Сумма в наименьших единицах валюты (центы для USD). 1000 = $10.00';
+COMMENT ON COLUMN payments.amount IS 'Сумма в копейках. 1000 копеек = 10 рублей; 100 копеек = 1 рубль.';
+COMMENT ON COLUMN payments.currency IS 'Код RUB по ISO 4217 — российский рубль.';
 COMMENT ON COLUMN payments.idempotency_key IS 'Уникальный ключ от клиента для предотвращения дублирования';
 COMMENT ON COLUMN payments.kafka_offset IS 'Kafka offset обработанного сообщения, хранится для exactly-once гарантий';
 
--- IDEMPOTENCY KEYS
+-- КЛЮЧИ ИДЕМПОТЕНТНОСТИ
 
 -- Таблица для кеширования ответов по idempotency key.
 --
 -- Зачем отдельная таблица если idempotency_key уже в payments?
 -- 1. Хранит сериализованный HTTP ответ - при повторном запросе
 --    повторяем исходный JSON-ответ (статус HTTP 201 фиксирован в API).
--- 2. expires_at limits only the response cache. The UNIQUE key in payments
---    permanently prevents reuse, even if this cache row is deleted.
--- 3. Быстрая проверка в начале обработки без JOIN с payments.
+-- 2. expires_at ограничивает только срок хранения кеша. Уникальный ключ в payments
+--    навсегда запрещает создать второй платёж с этим ключом, даже после удаления кеша.
+-- 3. Возврат исходного ответа после проверки совпадения запроса с записью в payments.
 CREATE TABLE idempotency_keys (
     -- Сам ключ - UUID или любая строка ≤ 255 символов
     key             VARCHAR(255)    PRIMARY KEY,
@@ -117,25 +118,25 @@ CREATE TABLE idempotency_keys (
 
     -- Сериализованный JSON ответ который мы вернули клиенту.
     -- При повторном запросе с тем же ключом возвращаем этот кеш.
-    -- Written atomically with the new payment, before its transaction commits.
+    -- Записывается вместе с новым платежом, до фиксации общей транзакции.
     response        JSONB,
 
     created_at      TIMESTAMPTZ     NOT NULL DEFAULT NOW(),
 
-    -- Response cache lives for 24 hours; an existing payment key remains reserved.
+    -- Кеш ответа хранится 24 часа; ключ существующего платежа остаётся занятым.
     -- Это защищает от бесконечного роста таблицы.
     expires_at      TIMESTAMPTZ     NOT NULL DEFAULT NOW() + INTERVAL '24 hours'
 );
 
 -- Индекс для очистки истёкших ключей.
--- Задача cron/pg_cron: DELETE FROM idempotency_keys WHERE expires_at < NOW()
+-- Пример задачи cron/pg_cron: DELETE FROM idempotency_keys WHERE expires_at < NOW()
 --
--- ВАЖНО: нельзя писать WHERE expires_at < NOW() в predicate индекса -
+-- ВАЖНО: нельзя писать WHERE expires_at < NOW() в условии индекса -
 -- NOW() не IMMUTABLE, PostgreSQL запретит это с ошибкой:
 --   "functions in index predicate must be marked IMMUTABLE"
 --
 -- Правильно: индекс по всему столбцу. PostgreSQL сам применит его
--- при запросах вида WHERE expires_at < NOW() через index scan.
+-- при запросах вида WHERE expires_at < NOW() с помощью поиска по индексу.
 CREATE INDEX idx_idempotency_keys_expires ON idempotency_keys (expires_at);
 
 COMMENT ON TABLE idempotency_keys IS
@@ -143,34 +144,25 @@ COMMENT ON TABLE idempotency_keys IS
 COMMENT ON COLUMN idempotency_keys.response IS
     'Сериализованный HTTP ответ. При повторном запросе возвращается без повторной обработки.';
 
--- PROCESSED KAFKA OFFSETS
+-- ОБРАБОТАННЫЕ ПОЗИЦИИ KAFKA
 
--- Таблица для exactly-once tracking на уровне Kafka.
+-- Хранит последнюю позицию Kafka, для которой сохранён окончательный результат.
+-- Если processor упал после фиксации БД, но до подтверждения сообщения в Kafka,
+-- сообщение может прийти повторно. Processor учитывает окончательный статус платежа
+-- и не выполняет завершённую операцию заново.
 --
--- КРИТИЧЕСКИ ВАЖНАЯ таблица!
---
--- Стандартная проблема:
---   Consumer прочитал сообщение -> обработал -> записал в payments ✓
---   Но не успел закоммитить offset в Kafka -> упал
---   При рестарте - Kafka снова присылает то же сообщение
---   Idempotency key в payments защищает - но только для тех сообщений
---   которые несут idempotency_key от клиента.
---   Внутренние события (retry events, etc.) могут не иметь уникального ключа.
---
--- Решение: записываем processed offset В ТОЙ ЖЕ транзакции что и платёж.
--- Если транзакция откатится - offset тоже не запишется.
--- Атомарность гарантирует: "платёж записан" ↔ "offset помечен обработанным".
---
--- При рестарте consumer: проверяем offset в этой таблице.
--- Если offset уже есть - пропускаем (уже обработано).
+-- Окончательный статус и offset записываются одной транзакцией PostgreSQL.
+-- Начало обращения к шлюзу ещё не является успешной обработкой сообщения.
+-- На партицию хранится одна строка, поэтому обработка должна завершаться по порядку
+-- и не переходить дальше сообщения с ошибкой. Сохранённый offset не уменьшается.
 CREATE TABLE processed_kafka_offsets (
     topic           VARCHAR(255)    NOT NULL,
     partition       INTEGER         NOT NULL,
 
     -- Последний обработанный offset для данного topic+partition.
     -- Не храним все offset'ы - только последний обработанный.
-    -- This is safe only when the application finishes messages in partition order
-    -- and never advances past a failed message.
+    -- Это безопасно, только если сообщения партиции завершаются по порядку
+    -- и обработка не продвигается дальше сообщения с ошибкой.
     offset_value    BIGINT          NOT NULL,
 
     processed_at    TIMESTAMPTZ     NOT NULL DEFAULT NOW(),
@@ -182,7 +174,7 @@ COMMENT ON TABLE processed_kafka_offsets IS
     'Последние обработанные Kafka offsets для exactly-once гарантий. '
     'Обновляется атомарно вместе с платежом в одной PostgreSQL транзакции.';
 
--- OUTBOX EVENTS (Outbox Pattern)
+-- СОБЫТИЯ OUTBOX
 
 -- Outbox Pattern - решение проблемы dual write.
 --
@@ -224,14 +216,14 @@ CREATE TABLE outbox_events (
                     DEFAULT 'pending'
                     CHECK (status IN ('pending', 'published', 'failed')),
 
-    -- Для retry логики
+    -- Для повторных попыток публикации
     retry_count     INTEGER         NOT NULL DEFAULT 0,
     last_error      TEXT,
 
     created_at      TIMESTAMPTZ     NOT NULL DEFAULT NOW(),
     published_at    TIMESTAMPTZ,
 
-    -- Для эффективной выборки unpublished событий
+    -- Для быстрой выборки ещё не опубликованных событий
     scheduled_for   TIMESTAMPTZ     NOT NULL DEFAULT NOW()
 );
 
@@ -239,7 +231,7 @@ CREATE TABLE outbox_events (
 CREATE INDEX idx_outbox_events_pending ON outbox_events (scheduled_for ASC)
     WHERE status = 'pending';
 
--- Cleanup index: удаляем старые опубликованные события
+-- Индекс для очистки: удаляем старые опубликованные события
 CREATE INDEX idx_outbox_events_cleanup ON outbox_events (published_at)
     WHERE status = 'published';
 
@@ -264,18 +256,18 @@ CREATE TRIGGER payments_updated_at
     FOR EACH ROW
     EXECUTE FUNCTION update_updated_at();
 
--- POSTGRES НАСТРОЙКИ ДЛЯ PRODUCTION
+-- НАСТРОЙКИ POSTGRESQL ДЛЯ РАБОЧЕЙ СРЕДЫ
 
 -- Эти настройки НЕ в SQL файле - устанавливаются в postgresql.conf.
 -- Документируем здесь для справки.
 
 -- max_connections = 200
---   Максимум соединений. Каждое ~5MB RAM.
+--   Максимум соединений; расход памяти зависит от запросов и настроек сервера.
 --   Для высокой нагрузки используй PgBouncer (connection pooling).
 
 -- wal_level = replica
 --   Уровень WAL (Write-Ahead Log).
---   replica supports physical replication; logical decoding needs logical.
+--   replica поддерживает физическую репликацию; для логического декодирования нужен logical.
 --   'logical' нужен для Outbox Pattern через CDC (Debezium).
 
 -- synchronous_commit = on
@@ -293,4 +285,5 @@ CREATE TRIGGER payments_updated_at
 
 -- work_mem = 64MB
 --   Память для операций сортировки и хэширования.
---   Устанавливай = total_ram / (max_connections * 2).
+--   Лимит относится к отдельным операциям запроса, а не ко всему соединению.
+--   Подбирать его нужно с учётом числа параллельных операций и доступной памяти.

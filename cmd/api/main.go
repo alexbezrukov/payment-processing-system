@@ -1,4 +1,4 @@
-// Payment API - HTTP сервис для создания и получения платежей.
+// API платежей — HTTP-сервис для создания и получения платежей.
 
 package main
 
@@ -42,7 +42,7 @@ func main() {
 		logger.Fatal("invalid config", zap.Error(err))
 	}
 
-	// OpenTelemetry + Prometheus
+	// Трассировка и метрики: OpenTelemetry и Prometheus
 	// Инициализируем ПЕРВЫМ - до любых других компонентов.
 	tel, err := telemetry.New(telemetry.Config{
 		ServiceName:    cfg.Telemetry.ServiceName,
@@ -86,8 +86,8 @@ func main() {
 	}
 	defer producer.Close()
 
-	// OUTBOX PUBLISHER
-	// Горутина, которая поллит outbox_events и публикует в Kafka.
+	// ПУБЛИКАЦИЯ СОБЫТИЙ ИЗ OUTBOX
+	// Горутина периодически читает outbox_events и публикует события в Kafka.
 	// Гарантирует доставку даже если Kafka была недоступна в момент создания платежа.
 	outboxPublisher := postgres.NewOutboxPublisher(
 		repo,
@@ -99,7 +99,7 @@ func main() {
 		cfg.Postgres.OutboxBatchSize,
 	)
 
-	// HTTP SERVER
+	// HTTP-СЕРВЕР
 	api := &APIServer{
 		repo:   repo,
 		tel:    tel,
@@ -111,7 +111,7 @@ func main() {
 	mux.HandleFunc("GET /payments/{id}", api.handleGetPayment)
 	mux.HandleFunc("GET /health", api.handleHealth)
 
-	// HTTPMiddleware: каждый запрос -> span + latency histogram
+	// HTTPMiddleware записывает span и длительность каждого HTTP-запроса.
 	wrappedMux := telemetry.HTTPMiddleware(tel.Metrics)(mux)
 
 	api.server = &http.Server{
@@ -135,7 +135,7 @@ func main() {
 		cancel()
 	}()
 
-	// Outbox publisher
+	// Публикация событий из outbox
 	go func() {
 		defer close(outboxDone)
 		if err := outboxPublisher.Run(ctx); err != nil {
@@ -143,7 +143,7 @@ func main() {
 		}
 	}()
 
-	// Shutdown сервера по сигналу
+	// Завершение работы сервера по сигналу
 	go func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
@@ -167,7 +167,7 @@ func main() {
 	logger.Info("payment API stopped")
 }
 
-// HTTP HANDLERS
+// ОБРАБОТЧИКИ HTTP-ЗАПРОСОВ
 
 func (a *APIServer) handleCreatePayment(w http.ResponseWriter, r *http.Request) {
 	ctx, span := otel.Tracer("payment-api").Start(r.Context(), "handleCreatePayment")
@@ -179,8 +179,8 @@ func (a *APIServer) handleCreatePayment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Validate BEFORE looking up a cached response: a key cannot silently
-	// turn a different amount or destination into an old successful request.
+	// Проверяем запрос до чтения кеша: прежний ключ не должен подменять
+	// запрос с другой суммой или получателем результатом старой операции.
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
@@ -219,8 +219,8 @@ func (a *APIServer) handleCreatePayment(w http.ResponseWriter, r *http.Request) 
 	_ = json.NewEncoder(w).Encode(domain.NewPaymentResponse(payment))
 }
 
-// A conflicting INSERT waits for the winner's transaction. By the time we
-// reach this method, its payment, response and outbox event are all committed.
+// При конфликте INSERT ждёт завершения конкурирующей транзакции. К моменту
+// вызова этого метода платёж, исходный ответ и событие outbox уже сохранены.
 func (a *APIServer) replayPayment(w http.ResponseWriter, r *http.Request, req domain.CreatePaymentRequest) {
 	ctx := r.Context()
 	payment, err := a.repo.GetPaymentByIdempotencyKey(ctx, req.IdempotencyKey)
@@ -240,8 +240,8 @@ func (a *APIServer) replayPayment(w http.ResponseWriter, r *http.Request, req do
 		a.writeError(w, http.StatusInternalServerError, "failed to load cached response")
 		return
 	}
-	// The cache can expire or be cleaned up. The permanent payment key
-	// still prevents a second payment; reconstruct the original pending response.
+	// Кеш может истечь или быть удалён. Уникальный ключ в таблице payments
+	// по-прежнему запрещает второй платёж; восстанавливаем исходный ответ со статусом pending.
 	payment.Status = domain.StatusPending
 	payment.ProcessedAt = nil
 	payment.ErrorMessage = nil
@@ -297,7 +297,7 @@ func (a *APIServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "service": "payment-api"})
 }
 
-// RESPONSE TYPES
+// ТИПЫ ОТВЕТОВ
 
 type ErrorResponse struct {
 	Error string `json:"error"`

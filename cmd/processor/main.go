@@ -1,10 +1,10 @@
-// Payment Processor - Kafka Consumer сервис.
+// Обработчик платежей — сервис чтения сообщений из Kafka.
 // Читает платежи из Kafka, обрабатывает идемпотентно, пишет результат в PostgreSQL.
 //
 // Exactly-once гарантии:
-//   1. The final payment result and Kafka offset commit together in PostgreSQL.
-//   2. Retries reuse the same gateway idempotency key.
-//   3. Confirmed rejections go to DLQ; uncertain outcomes remain retryable.
+//   1. Окончательный результат платежа и Kafka offset сохраняются вместе в PostgreSQL.
+//   2. При повторных обращениях к шлюзу используется прежний ключ идемпотентности.
+//   3. Подтверждённые отказы отправляются в DLQ; при неизвестном результате возможен повтор.
 
 package main
 
@@ -72,7 +72,7 @@ func run() error {
 	repo.DB().SetConnMaxLifetime(cfg.Postgres.ConnMaxLifetime)
 	repo.DB().SetConnMaxIdleTime(cfg.Postgres.ConnMaxIdleTime)
 
-	// Dead Letter Queue receives confirmed, non-retryable gateway rejections.
+	// DLQ — очередь для подтверждённых отказов шлюза, которые бессмысленно повторять.
 	// Оператор может потом проанализировать и воспроизвести.
 	dlqProducer, err := kafka.NewProducer(
 		kafka.DefaultProducerConfig(cfg.Kafka.Brokers, cfg.Kafka.DLQTopic),
@@ -102,7 +102,7 @@ func run() error {
 		logger.Fatal("failed to create consumer", zap.Error(err))
 	}
 
-	// RUN
+	// ЗАПУСК
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
@@ -126,7 +126,7 @@ func run() error {
 	return nil
 }
 
-// PAYMENT PROCESSOR
+// ОБРАБОТКА ПЛАТЕЖЕЙ
 
 // PaymentProcessor - бизнес-логика обработки платежей.
 type PaymentProcessor struct {
@@ -150,8 +150,8 @@ func NewPaymentProcessor(
 	}
 }
 
-// HandleEvent returns nil only after a final result is durably recorded.
-// Any error keeps the Kafka message uncommitted.
+// HandleEvent возвращает nil только после сохранения окончательного результата.
+// При ошибке сообщение Kafka остаётся неподтверждённым.
 func (p *PaymentProcessor) HandleEvent(ctx context.Context, event domain.PaymentEvent) error {
 	ctx, span := otel.Tracer("payment-processor").Start(ctx, "HandleEvent")
 	defer span.End()
@@ -170,8 +170,8 @@ func (p *PaymentProcessor) HandleEvent(ctx context.Context, event domain.Payment
 	return p.handlePaymentCreated(ctx, event)
 }
 
-// handlePaymentCreated uses the database as the source of truth. Kafka carries
-// a copy of the request, but cannot override an existing payment's amount or key.
+// handlePaymentCreated использует БД как источник достоверных данных. Сообщение Kafka
+// содержит копию запроса, но не может изменить сумму или ключ существующего платежа.
 func (p *PaymentProcessor) handlePaymentCreated(ctx context.Context, event domain.PaymentEvent) error {
 	start := time.Now()
 	stored, err := p.repo.GetPayment(ctx, event.Payment.ID)
@@ -192,7 +192,7 @@ func (p *PaymentProcessor) handlePaymentCreated(ctx context.Context, event domai
 	payment.KafkaPartition = event.Payment.KafkaPartition
 	payment.KafkaOffset = event.Payment.KafkaOffset
 	if payment.Status == domain.StatusCompleted || payment.Status == domain.StatusFailed {
-		// An outbox replay may have a new Kafka offset. Do not call the gateway.
+		// Повторная публикация из outbox может получить новый Kafka offset. Шлюз повторно не вызываем.
 		return p.repo.ProcessPaymentWithOffset(ctx, payment)
 	}
 
@@ -208,8 +208,8 @@ func (p *PaymentProcessor) handlePaymentCreated(ctx context.Context, event domai
 	result, gatewayErr := p.processWithGateway(ctx, payment)
 	if gatewayErr != nil {
 		if !isNonRetryableError(gatewayErr) {
-			// A timeout is an UNKNOWN result, not a confirmed rejection.
-			// Leave the payment processing and reuse the same gateway key.
+			// Таймаут означает неизвестный результат, а не подтверждённый отказ.
+			// Оставляем статус processing; при повторе используем прежний ключ шлюза.
 			return gatewayErr
 		}
 		payment.Status = domain.StatusFailed
@@ -224,7 +224,7 @@ func (p *PaymentProcessor) handlePaymentCreated(ctx context.Context, event domai
 		payment.ErrorMessage = nil
 	}
 
-	// Only now is the business result known. Save result + offset atomically.
+	// Результат операции известен: сохраняем его вместе с offset в одной транзакции.
 	if err := p.repo.ProcessPaymentWithOffset(ctx, payment); err != nil {
 		return fmt.Errorf("save payment result and offset: %w", err)
 	}
@@ -239,7 +239,7 @@ func (p *PaymentProcessor) handlePaymentCreated(ctx context.Context, event domai
 	return nil
 }
 
-// PAYMENT GATEWAY
+// ПЛАТЁЖНЫЙ ШЛЮЗ
 
 // GatewayResult - результат успешного платежа от шлюза.
 type GatewayResult struct {
@@ -248,7 +248,7 @@ type GatewayResult struct {
 
 // GatewayError - ошибка от платёжного шлюза.
 type GatewayError struct {
-	Code      string // "INSUFFICIENT_FUNDS", "CARD_BLOCKED", "GATEWAY_TIMEOUT", etc.
+	Code      string // "INSUFFICIENT_FUNDS", "CARD_BLOCKED", "GATEWAY_TIMEOUT", и т. п.
 	Message   string
 	Retryable bool
 }
@@ -257,9 +257,9 @@ func (e *GatewayError) Error() string {
 	return fmt.Sprintf("[%s] %s", e.Code, e.Message)
 }
 
-// processWithGateway is a deterministic teaching stub; it moves no money.
-// A real gateway MUST persist results by idempotency key across processes and
-// restarts. A stable string alone is not a substitute for that gateway contract.
+// processWithGateway — предсказуемая учебная заглушка без реального движения денег.
+// Настоящий шлюз должен хранить результат по ключу идемпотентности независимо
+// от процессов и перезапусков. Одна лишь стабильная строка не обеспечивает эту гарантию.
 func (p *PaymentProcessor) processWithGateway(ctx context.Context, payment domain.Payment) (*GatewayResult, error) {
 	select {
 	case <-ctx.Done():
@@ -295,9 +295,9 @@ func isNonRetryableError(err error) bool {
 	return false
 }
 
-// sendToDLQ waits for delivery confirmation. If it fails, the original
-// message remains uncommitted. A crash can still duplicate DLQ events, so the
-// original EventID is retained for downstream deduplication.
+// sendToDLQ ждёт подтверждения доставки. При ошибке исходное сообщение
+// остаётся неподтверждённым. При сбое в DLQ всё же возможен дубликат, поэтому
+// сохраняем исходный EventID, чтобы получатель мог распознать повтор.
 func (p *PaymentProcessor) sendToDLQ(ctx context.Context, event domain.PaymentEvent, reason error) error {
 	event.EventType = domain.EventPaymentFailed
 	event.Payment.Status = domain.StatusFailed

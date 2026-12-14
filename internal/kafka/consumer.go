@@ -1,6 +1,6 @@
-// Kafka Consumer с exactly-once обработкой.
+// Получатель сообщений Kafka с идемпотентной обработкой.
 //
-// ТЕОРИЯ: Offset Management
+// ТЕОРИЯ: УПРАВЛЕНИЕ ПОЗИЦИЕЙ ЧТЕНИЯ
 //
 // Kafka хранит позицию чтения (offset) для каждого consumer group + partition.
 // Consumer периодически "коммитит" offset - говорит "я обработал до сюда".
@@ -21,18 +21,18 @@
 //   enable.auto.commit=false
 //   Коммитим offset ТОЛЬКО после успешной записи в БД.
 //   Но даже тогда остаётся окно между записью в БД и коммитом offset.
-//   Поэтому нужна идемпотентность в БД (idempotency_keys таблица).
+//   Поэтому processor проверяет сохранённый результат платежа и записывает его вместе с offset.
 //
-// ISOLATION LEVEL:
+// УРОВЕНЬ ИЗОЛЯЦИИ:
 //   isolation.level=read_committed - consumer видит только закоммиченные
 //   транзакции Kafka. Незакоммиченные сообщения от транзакционных producer'ов
 //   просто не видны. Это важно когда producer использует транзакции.
 //
-// REBALANCE:
+// ПЕРЕРАСПРЕДЕЛЕНИЕ ПАРТИЦИЙ:
 //   Когда consumer group меняется (добавился/упал consumer),
 //   Kafka перераспределяет partitions между consumers (rebalance).
-//   Each completed message is committed synchronously before the next Poll.
-//   Rebalance can replay an uncommitted message; database idempotency makes that safe.
+//   Каждое обработанное сообщение подтверждается синхронно до следующего Poll.
+//   После перераспределения неподтверждённое сообщение может прийти снова; повтор защищён идемпотентностью в БД.
 
 package kafka
 
@@ -57,13 +57,13 @@ type ConsumerConfig struct {
 	Topic   string
 
 	// GroupID - идентификатор consumer group.
-	// Все instances с одинаковым GroupID читают из разных partitions одного топика.
-	// Это horizontal scaling: N instances = читаем из N partitions параллельно.
+	// Экземпляры с одинаковым GroupID получают разные партиции одного топика.
+	// Так работает горизонтальное масштабирование: число партиций ограничивает параллелизм группы.
 	GroupID string
 
 	// MaxPollIntervalMs - максимальное время между двумя Poll() вызовами.
-	// Если consumer не вызывал Poll() дольше этого времени,
-	// Kafka считает его мёртвым и триггерит rebalance.
+	// Если получатель не вызывал Poll() дольше этого времени,
+	// Kafka исключает его из группы и запускает перераспределение партиций.
 	// Должно быть > максимального времени обработки одного сообщения.
 	MaxPollIntervalMs int
 
@@ -86,20 +86,20 @@ func DefaultConsumerConfig(brokers, topic, groupID string) ConsumerConfig {
 		Topic:             topic,
 		GroupID:           groupID,
 		MaxPollIntervalMs: 300000, // 5 минут - время на обработку одного сообщения
-		SessionTimeoutMs:  10000,  // 10 секунд heartbeat
+		SessionTimeoutMs:  10000,  // 10 секунд до признания получателя недоступным при отсутствии heartbeat.
 		FetchMinBytes:     1,      // Не ждём накопления
-		FetchMaxWaitMs:    500,    // 500ms максимум
+		FetchMaxWaitMs:    500,    // Не более 500 мс ожидания.
 	}
 }
 
 // MessageHandler - функция обработки одного сообщения.
 // Должна быть ИДЕМПОТЕНТНОЙ - может быть вызвана несколько раз с одним сообщением.
-// Errors preserve the uncommitted message for retry or operator recovery.
-// Return an error for an unhandled invalid message; nil permits its offset to commit.
+// При ошибке сообщение остаётся неподтверждённым для повтора или ручного восстановления.
+// Некорректное необработанное сообщение должно вернуть ошибку; nil разрешает подтвердить его offset.
 type MessageHandler func(ctx context.Context, event domain.PaymentEvent) error
 
-// Consumer processes one message at a time. This intentionally trades throughput
-// for a clear rule: never advance past a message that has not finished.
+// Consumer обрабатывает сообщения последовательно. Это ограничивает пропускную способность,
+// зато позволяет соблюдать простое правило: не переходить к следующему сообщению до завершения текущего.
 type Consumer struct {
 	consumer *kafka.Consumer
 	config   ConsumerConfig
@@ -138,16 +138,16 @@ func NewConsumer(cfg ConsumerConfig, handler MessageHandler, logger *zap.Logger)
 func (c *Consumer) Run(ctx context.Context) error {
 	defer c.consumer.Close()
 	for ctx.Err() == nil {
-		// librdkafka sends heartbeats in the background. Poll must be called
-		// within max.poll.interval.ms, not within heartbeat.interval.ms.
+		// librdkafka отправляет heartbeat в фоновом режиме. Poll нужно вызывать
+		// с интервалом меньше max.poll.interval.ms; это отдельный параметр от heartbeat.interval.ms.
 		switch event := c.consumer.Poll(100).(type) {
 		case *kafka.Message:
 			if err := c.processMessage(ctx, event); err != nil {
 				if ctx.Err() != nil {
 					return nil
 				}
-				// Not committing does NOT rewind the local consumer position.
-				// Stop rather than reading a later message and committing over it.
+				// Отсутствие commit не возвращает локальную позицию чтения назад.
+				// Останавливаемся, чтобы более поздний commit не пропустил проблемное сообщение.
 				return err
 			}
 		case kafka.Error:
@@ -171,7 +171,7 @@ func (c *Consumer) processMessage(ctx context.Context, msg *kafka.Message) error
 
 	var event domain.PaymentEvent
 	if err := json.Unmarshal(msg.Value, &event); err != nil {
-		// Keep the raw record in Kafka for operator inspection; never silently drop it.
+		// Сохраняем исходное сообщение в Kafka для ручного разбора; не пропускаем его молча.
 		return fmt.Errorf("invalid event at %s: %w", msg.TopicPartition, err)
 	}
 	if event.EventID == uuid.Nil || event.Payment.ID == uuid.Nil || msg.TopicPartition.Topic == nil {
@@ -181,8 +181,8 @@ func (c *Consumer) processMessage(ctx context.Context, msg *kafka.Message) error
 	event.Payment.KafkaPartition = msg.TopicPartition.Partition
 	event.Payment.KafkaOffset = int64(msg.TopicPartition.Offset)
 
-	// All attempts operate on THIS message. Bound the total processing time
-	// so a temporary failure cannot block polling beyond max.poll.interval.ms.
+	// Все попытки относятся к текущему сообщению. Ограничиваем общее время обработки,
+	// чтобы временная ошибка не задержала следующий Poll дольше max.poll.interval.ms.
 	attemptCtx, cancel := context.WithTimeout(ctx, time.Duration(c.config.MaxPollIntervalMs)*time.Millisecond/2)
 	defer cancel()
 	const maxAttempts = 3
@@ -204,8 +204,8 @@ func (c *Consumer) processMessage(ctx context.Context, msg *kafka.Message) error
 	return nil
 }
 
-// Kafka stores the NEXT offset to read. CommitMessage adds one for us.
-// A failed commit stops consumption; replay is safe because the result is in PG.
+// Kafka хранит offset следующего сообщения для чтения. CommitMessage сам прибавляет единицу.
+// При ошибке commit чтение останавливается; результат уже в PostgreSQL, поэтому повтор безопасен.
 func (c *Consumer) commitOffset(msg *kafka.Message) error {
 	committed, err := c.consumer.CommitMessage(msg)
 	if err != nil {
@@ -224,7 +224,7 @@ func (c *Consumer) rebalanceCallback(kc *kafka.Consumer, event kafka.Event) erro
 	case kafka.AssignedPartitions:
 		return kc.IncrementalAssign(event.Partitions)
 	case kafka.RevokedPartitions:
-		// Successful messages have already been committed synchronously.
+		// Успешно обработанные сообщения уже подтверждены синхронно.
 		return kc.IncrementalUnassign(event.Partitions)
 	}
 	return nil

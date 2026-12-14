@@ -1,7 +1,7 @@
 // Outbox Pattern - надёжная доставка событий из PostgreSQL в Kafka.
 //
 // ПРОБЛЕМА:
-// Without an outbox, an API might do:
+// Без outbox API мог бы выполнить такие отдельные действия:
 //   1. INSERT payment в PostgreSQL - атомарно
 //   2. Publish event в Kafka       - отдельная операция
 //
@@ -20,10 +20,10 @@
 //     но до UPDATE status='published' -> при рестарте опубликует снова.
 //   - Consumer идемпотентен -> дубликат безопасен.
 //
-// POLLING vs CDC:
-//   Polling (этот файл): SELECT каждые N секунд. Просто, всегда работает.
-//   CDC (Debezium): читает WAL PostgreSQL, меньше latency, нет polling overhead.
-//   В production при высокой нагрузке - CDC. При умеренной - polling достаточен.
+// ПЕРИОДИЧЕСКИЙ ОПРОС И CDC:
+//   Периодический опрос в этом файле: SELECT с заданным интервалом.
+//   CDC через Debezium читает WAL PostgreSQL и не требует периодических SELECT.
+//   Выбор зависит от нагрузки, допустимой задержки и возможностей сопровождения.
 
 package postgres
 
@@ -111,9 +111,9 @@ func (p *OutboxPublisher) Run(ctx context.Context) error {
 	}
 }
 
-// processBatch keeps each row locked until publication and its database update
-// finish. Closing rows alone does NOT release locks in an explicit transaction.
-// One event per transaction keeps the lock duration bounded and the example simple.
+// processBatch удерживает блокировку строки до публикации события и фиксации
+// изменений в БД. Закрытие курсора не освобождает блокировки явной транзакции.
+// Обработка одного события на транзакцию ограничивает время блокировки и упрощает пример.
 func (p *OutboxPublisher) processBatch(ctx context.Context) error {
 	for i := 0; i < p.batchSize; i++ {
 		found := false
@@ -160,8 +160,8 @@ func (p *OutboxPublisher) publishEvent(ctx context.Context, tx *sqlx.Tx, event O
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		// A Kafka outage must not permanently strand a valid payment.
-		// Retry indefinitely, but cap the delay at 64 seconds.
+		// Недоступность Kafka не должна навсегда остановить обработку корректного платежа.
+		// Продолжаем повторы без ограничения количества, но задержка не превышает 64 секунд.
 		delay := p.retryBaseDelay * time.Duration(1<<uint(min(event.RetryCount, 6)))
 		p.logger.Warn("outbox publication failed, retry scheduled",
 			zap.String("event_id", event.ID.String()), zap.Error(err))
@@ -186,7 +186,7 @@ func (p *OutboxPublisher) publishEvent(ctx context.Context, tx *sqlx.Tx, event O
 // InsertPaymentWithOutbox атомарно записывает платёж И outbox событие.
 // Это основной метод для создания платежей с гарантированной доставкой.
 //
-// Never replace this transaction with separate database and Kafka writes.
+// Нельзя заменять эту транзакцию отдельной записью в БД и отправкой в Kafka.
 func (r *Repository) InsertPaymentWithOutbox(ctx context.Context,
 	payment domain.Payment, event domain.PaymentEvent) error {
 	return r.withTransaction(ctx, func(tx *sqlx.Tx) error {
@@ -227,7 +227,7 @@ func (r *Repository) InsertPaymentWithOutbox(ctx context.Context,
 			return ErrDuplicateIdempotencyKey
 		}
 
-		// Save the complete initial response before making the payment visible.
+		// Сохраняем полный исходный ответ до фиксации транзакции платежа.
 		response, err := json.Marshal(domain.NewPaymentResponse(payment))
 		if err != nil {
 			return err

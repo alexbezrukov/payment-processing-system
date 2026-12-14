@@ -5,18 +5,18 @@
 
 -- BRIN индекс для created_at - очень маленький, эффективен для
 -- временны́х рядов где физический порядок строк ≈ временно́му порядку.
--- Подходит для range queries: "все платежи за последний час".
+-- Подходит для запросов по диапазону: "все платежи за последний час".
 -- BRIN намного меньше обычного B-tree (в 100+ раз).
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_payments_created_brin
     ON payments USING BRIN (created_at)
     WITH (pages_per_range = 128);
 
--- PARTITIONING (для очень больших таблиц)
+-- ПАРТИЦИОНИРОВАНИЕ ОЧЕНЬ БОЛЬШИХ ТАБЛИЦ
 
 -- При 10M+ платежей в месяц рассмотри партиционирование по месяцам.
 -- Это позволяет:
---   - Быстро удалять старые данные (DROP PARTITION vs DELETE)
---   - Partition pruning: запросы за "этот месяц" не сканируют исторические данные
+--   - Быстро удалять старые данные (DROP PARTITION вместо DELETE)
+--   - Отсечение ненужных партиций: запросы за "этот месяц" не сканируют исторические данные
 --
 -- Пример (раскомментировать при необходимости):
 -- CREATE TABLE payments_2024_01 PARTITION OF payments
@@ -28,14 +28,14 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_payments_created_brin
 -- Установка: CREATE EXTENSION pg_cron;
 -- Нужно добавить в shared_preload_libraries = 'pg_cron'
 
--- Удалять истёкшие idempotency keys каждый час
+-- Удалять истёкшие записи кеша идемпотентности каждый час
 -- SELECT cron.schedule(
 --     'cleanup-idempotency-keys',
 --     '0 * * * *',
 --     $$DELETE FROM idempotency_keys WHERE expires_at < NOW() - INTERVAL '1 hour'$$
 -- );
 
--- Удалять опубликованные outbox events старше 7 дней
+-- Удалять опубликованные события outbox старше 7 дней
 -- SELECT cron.schedule(
 --     'cleanup-outbox-events',
 --     '0 2 * * *',
@@ -43,14 +43,14 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_payments_created_brin
 --       WHERE status = 'published' AND published_at < NOW() - INTERVAL '7 days'$$
 -- );
 
--- VACUUM настройки для горячих таблиц
+-- НАСТРОЙКИ VACUUM ДЛЯ ЧАСТО ОБНОВЛЯЕМЫХ ТАБЛИЦ
 
 -- Для таблиц с частыми UPDATE (payments меняет status) -
--- autovacuum должен работать чаще чтобы не копить dead tuples.
+-- autovacuum должен работать чаще чтобы не накапливать устаревшие версии строк.
 ALTER TABLE payments SET (
-    autovacuum_vacuum_scale_factor = 0.01,   -- vacuumим при 1% dead tuples (vs 20% default)
-    autovacuum_analyze_scale_factor = 0.005, -- analyzuem при 0.5% (vs 10% default)
-    autovacuum_vacuum_cost_delay = 2         -- быстрее vacuum (2ms vs 20ms default)
+    autovacuum_vacuum_scale_factor = 0.01,   -- vacuumим при 1% устаревших версий строк (vs 20% по умолчанию)
+    autovacuum_analyze_scale_factor = 0.005, -- analyzuem при 0.5% (vs 10% по умолчанию)
+    autovacuum_vacuum_cost_delay = 2         -- быстрее vacuum (2ms вместо 20 мс по умолчанию)
 );
 
 -- idempotency_keys - много INSERT и DELETE (истечение)

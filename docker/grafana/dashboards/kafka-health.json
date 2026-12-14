@@ -1,7 +1,7 @@
 {
   "uid": "kafka-health",
-  "title": "Payment processing — counters and optional Kafka lag",
-  "description": "Прикладные счётчики платежей. Kafka lag требует отдельного exporter.",
+  "title": "Обработка платежей — счётчики и отставание Kafka",
+  "description": "Счётчики приложения. Для измерения отставания Kafka нужен отдельный экспортёр.",
   "tags": ["kafka", "infrastructure"],
   "timezone": "browser",
   "refresh": "10s",
@@ -12,8 +12,8 @@
 
     {
       "id": 1,
-      "title": "Consumer Lag — Total (external metric required)",
-      "description": "kafka_consumer_lag is not exported by this example. Requires an external exporter; no data does not mean zero lag.",
+      "title": "Общее отставание Kafka: нужен внешний экспортёр",
+      "description": "Пример не экспортирует kafka_consumer_lag. Нужен внешний экспортёр; отсутствие данных не означает нулевое отставание.",
       "type": "stat",
       "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -29,37 +29,37 @@
           ]}
         }
       },
-      "targets": [{ "expr": "sum(kafka_consumer_lag)", "legendFormat": "total lag" }]
+      "targets": [{ "expr": "sum(kafka_consumer_lag)", "legendFormat": "общее отставание" }]
     },
 
     {
       "id": 2,
-      "title": "Payments created / sec",
-      "description": "Committed API creations; this is not a Kafka publication counter.",
+      "title": "Созданные платежи / с",
+      "description": "Новые платежи, сохранённые API. Это не счётчик публикаций в Kafka.",
       "type": "stat",
       "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "options": { "colorMode": "background", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
       "fieldConfig": { "defaults": { "unit": "reqps", "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] } } },
-      "targets": [{ "expr": "sum(rate(payments_created_total[1m]))", "legendFormat": "payments/s" }]
+      "targets": [{ "expr": "sum(rate(payments_created_total[1m]))", "legendFormat": "платежей/с" }]
     },
 
     {
       "id": 3,
-      "title": "Payments completed / sec",
-      "description": "Successful business results; this is not a Kafka consumption counter.",
+      "title": "Успешные платежи / с",
+      "description": "Сохранённые успешные результаты операций. Это не счётчик прочитанных сообщений Kafka.",
       "type": "stat",
       "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "options": { "colorMode": "background", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
       "fieldConfig": { "defaults": { "unit": "reqps", "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] } } },
-      "targets": [{ "expr": "sum(rate(payments_processed_total[1m]))", "legendFormat": "payments/s" }]
+      "targets": [{ "expr": "sum(rate(payments_processed_total[1m]))", "legendFormat": "платежей/с" }]
     },
 
     {
       "id": 4,
-      "title": "Creation minus finalization rate (estimate)",
-      "description": "Difference between application counters, not actual Kafka lag. Crash windows can lose metric increments.",
+      "title": "Разница скоростей создания и завершения: оценка",
+      "description": "Разница скоростей по счётчикам приложения. Это не фактическое отставание Kafka; при сбоях часть записей метрик может потеряться.",
       "type": "stat",
       "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -77,14 +77,14 @@
       },
       "targets": [{
         "expr": "sum(rate(payments_created_total[1m])) - (sum(rate(payments_processed_total[1m])) + sum(rate(payments_failed_total[1m])))",
-        "legendFormat": "created - finalized"
+        "legendFormat": "создано − завершено"
       }]
     },
 
     {
       "id": 10,
-      "title": "Consumer Lag по партициям (Timeline) (external metric required)",
-      "description": "kafka_consumer_lag is not exported by this example. Requires an external exporter; no data does not mean zero lag.",
+      "title": "Отставание по партициям: нужен внешний экспортёр",
+      "description": "Пример не экспортирует kafka_consumer_lag. Нужен внешний экспортёр; отсутствие данных не означает нулевое отставание.",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 4, "w": 24, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -106,14 +106,14 @@
       },
       "targets": [{
         "expr": "kafka_consumer_lag",
-        "legendFormat": "partition-{{partition}}"
+        "legendFormat": "партиция {{partition}}"
       }]
     },
 
     {
       "id": 20,
-      "title": "Creation vs finalization rate (application counters)",
-      "description": "Линии должны идти параллельно. Расхождение = lag растёт.",
+      "title": "Скорость создания и завершения платежей",
+      "description": "Сравниваем новые платежи и окончательные результаты по счётчикам приложения. При обработке старой очереди скорость завершения может быть выше скорости создания.",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -129,15 +129,15 @@
         ]
       },
       "targets": [
-        { "expr": "sum(rate(payments_created_total[1m]))", "legendFormat": "produce" },
-        { "expr": "sum(rate(payments_processed_total[1m])) + sum(rate(payments_failed_total[1m]))", "legendFormat": "consume" }
+        { "expr": "sum(rate(payments_created_total[1m]))", "legendFormat": "создано" },
+        { "expr": "sum(rate(payments_processed_total[1m])) + sum(rate(payments_failed_total[1m]))", "legendFormat": "завершено" }
       ]
     },
 
     {
       "id": 21,
-      "title": "Confirmed payment rejections / sec",
-      "description": "Confirmed rejected payment results, not Kafka offset commits.",
+      "title": "Подтверждённые отказы платежей / с",
+      "description": "Сохранённые отказы платежей. Это не число подтверждений offsets Kafka.",
       "type": "timeseries",
       "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -145,7 +145,7 @@
       "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "lineWidth": 1, "fillOpacity": 10 } } },
       "targets": [{
         "expr": "sum(rate(payments_failed_total[1m]))",
-        "legendFormat": "rejected/s"
+        "legendFormat": "отказов/с"
       }]
     }
   ]

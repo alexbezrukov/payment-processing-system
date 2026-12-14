@@ -1,9 +1,9 @@
-// Observability - трейсинг (OpenTelemetry) + метрики (Prometheus).
+// Наблюдаемость: трассировка OpenTelemetry и метрики Prometheus.
 //
-// Три столпа observability:
-//   1. Logs  (zap)            - ЧТО произошло
-//   2. Metrics (Prometheus)   - СКОЛЬКО раз и КАК БЫСТРО
-//   3. Traces (OpenTelemetry) - ГДЕ ИМЕННО в цепочке сервисов
+// Три составляющие наблюдаемости:
+//   1. Журналы  (zap)            - ЧТО произошло
+//   2. Метрики (Prometheus) — сколько раз и как быстро.
+//   3. Трассы (OpenTelemetry) — где именно в цепочке сервисов.
 //
 // Структура:
 //   - New()          создаёт TracerProvider + MeterProvider + HTTP /metrics эндпоинт
@@ -32,7 +32,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// Config - конфигурация telemetry.
+// Config — настройки трассировки и метрик.
 type Config struct {
 	ServiceName    string
 	ServiceVersion string
@@ -40,7 +40,7 @@ type Config struct {
 	MetricsPort    string // ":8081" для api, ":8082" для processor
 }
 
-// Telemetry - центральный объект observability.
+// Telemetry — общий объект трассировки и метрик.
 // Создаётся один раз в main(), передаётся во все компоненты.
 type Telemetry struct {
 	TracerProvider *sdktrace.TracerProvider
@@ -51,31 +51,31 @@ type Telemetry struct {
 
 // Metrics - все Prometheus метрики.
 // Собраны в одном месте: не создавай метрики в каждой функции,
-// это дорого (lookup в registry при каждом вызове).
+// это требует повторного поиска в реестре при каждом вызове.
 type Metrics struct {
 	// Счётчики (Int64Counter)
 	// Монотонно возрастают. В Prometheus: rate(metric[1m]) - скорость.
 
-	// payments_created_total - каждый POST /payments
+	// payments_created_total — новые платежи, сохранённые API; повторы сюда не входят.
 	PaymentsCreated metric.Int64Counter
 
 	// payments_processed_total - каждый успешно обработанный платёж (processor)
 	PaymentsProcessed metric.Int64Counter
 
-	// payments_failed_total - платёж отклонён (gateway error)
+	// payments_failed_total — сохранённый окончательный отказ платёжного шлюза.
 	PaymentsFailed metric.Int64Counter
 
-	// payments_duplicates_blocked_total - заблокировано idempotency key.
-	// Counts prevented duplicate HTTP requests; it cannot prove gateway correctness.
+	// payments_duplicates_blocked_total — распознанные повторные запросы с прежним ключом.
+	// Считает распознанные HTTP-повторы, но не доказывает корректность списаний у шлюза.
 	DuplicatesBlocked metric.Int64Counter
 
 	// Гистограммы (Float64Histogram)
 	// Хранят распределение. Позволяют считать p50/p95/p99.
-	// НИКОГДА не используй average для latency - он скрывает выбросы.
+	// Одного среднего времени недостаточно: для оценки медленных запросов нужны перцентили.
 
-	// payment_processing_duration_seconds - end-to-end latency:
-	//   API: от получения HTTP запроса до записи в БД
-	//   Processor: от чтения Kafka до завершения обработки
+	// payment_processing_duration_seconds — длительность попытки обработки, сохранившей окончательный результат.
+	//   Время ожидания в outbox и Kafka в эту метрику не входит.
+	//   Длительность HTTP-запросов хранится отдельно в HTTPDuration.
 	ProcessingDuration metric.Float64Histogram
 	HTTPDuration       metric.Float64Histogram
 }
@@ -83,9 +83,9 @@ type Metrics struct {
 // New инициализирует telemetry.
 // Запускает HTTP сервер /metrics на MetricsPort для Prometheus scraping.
 func New(cfg Config) (*Telemetry, error) {
-	// Resource
+	// Сведения об экземпляре сервиса: Resource
 	// Описывает этот экземпляр сервиса.
-	// Все spans и метрики помечаются этими атрибутами.
+	// Эти атрибуты описывают сервис в трассировке и экспортируемых метриках.
 	res, err := resource.New(context.Background(),
 		resource.WithAttributes(
 			attribute.String("service.name", cfg.ServiceName),
@@ -97,10 +97,10 @@ func New(cfg Config) (*Telemetry, error) {
 		return nil, fmt.Errorf("failed to create otel resource: %w", err)
 	}
 
-	// TracerProvider
-	// Управляет трейсами. AlwaysSample = 100% сэмплинг (для dev).
-	// В production: sdktrace.ParentBased(sdktrace.TraceIDRatioBased(0.1))
-	// Без OTLP экспортёра spans остаются локально - добавь при необходимости:
+	// Управление трассировкой: TracerProvider
+	// Управляет трассами. AlwaysSample включает запись всех spans для разработки.
+	// В рабочей среде: sdktrace.ParentBased(sdktrace.TraceIDRatioBased(0.1))
+	// Без экспортёра OTLP spans не отправляются во внешнее хранилище; пример подключения:
 	//   exp, _ := otlptracehttp.New(ctx, otlptracehttp.WithEndpoint("collector:4318"))
 	//   sdktrace.WithBatcher(exp)
 	tracerProvider := sdktrace.NewTracerProvider(
@@ -110,7 +110,7 @@ func New(cfg Config) (*Telemetry, error) {
 	otel.SetTracerProvider(tracerProvider)
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
 
-	// MeterProvider + Prometheus Exporter
+	// Сбор и экспорт метрик: MeterProvider и экспортёр Prometheus
 	// otelprometheus регистрирует сборщик в prometheus.DefaultRegisterer.
 	// При GET /metrics Prometheus читает накопленные значения.
 	promExporter, err := otelprometheus.New()
@@ -131,7 +131,7 @@ func New(cfg Config) (*Telemetry, error) {
 		return nil, fmt.Errorf("failed to create metrics: %w", err)
 	}
 
-	// Bind synchronously: an occupied metrics port is a visible startup error.
+	// Занимаем порт синхронно: если он недоступен, сразу возвращаем ошибку запуска.
 	listener, err := net.Listen("tcp", cfg.MetricsPort)
 	if err != nil {
 		_ = meterProvider.Shutdown(context.Background())
@@ -163,8 +163,8 @@ func New(cfg Config) (*Telemetry, error) {
 
 // newMetrics создаёт все инструменты метрик.
 //
-// Naming conventions (Prometheus best practices):
-//   - snake_case
+// Правила именования метрик Prometheus:
+//   - Стиль snake_case: слова разделены подчёркиваниями.
 //   - Единицы в имени: _seconds, _bytes, _total
 //   - Счётчики: _total
 //   - Гистограммы: _seconds / _bytes
@@ -202,13 +202,13 @@ func newMetrics(meter metric.Meter) (*Metrics, error) {
 		return nil, fmt.Errorf("payments_duplicates_blocked_total: %w", err)
 	}
 
-	// Histogram buckets для latency в секундах.
+	// Границы интервалов гистограммы длительности в секундах.
 	// Выбраны вокруг реальных ожидаемых значений:
-	//   5ms   - очень быстро (только БД)
-	//   25ms  - норма (БД + минимальная обработка)
-	//   100ms - приемлемо (БД + gateway)
-	//   500ms - медленно, нужно расследовать
-	//   2s    - критично
+	//   5 мс   - очень быстро (только БД)
+	//   25 мс  - норма (БД + минимальная обработка)
+	//   100 мс - приемлемо (БД и шлюз)
+	//   500 мс - медленно, нужно расследовать
+	//   2 с    - критично
 	processingDuration, err := meter.Float64Histogram(
 		"payment_processing_duration_seconds",
 		metric.WithDescription("End-to-end payment processing duration in seconds"),
@@ -243,7 +243,7 @@ func (t *Telemetry) Shutdown(ctx context.Context) {
 	_ = t.MeterProvider.Shutdown(ctx)
 }
 
-// HTTP MIDDLEWARE
+// ПРОМЕЖУТОЧНЫЙ ОБРАБОТЧИК HTTP
 
 // wrappedResponseWriter перехватывает HTTP статус код
 // чтобы записать его в span и метрики.
@@ -275,7 +275,7 @@ func (w *wrappedResponseWriter) Write(data []byte) (int, error) {
 
 // HTTPMiddleware добавляет к каждому HTTP запросу:
 //   - OpenTelemetry span с атрибутами запроса/ответа
-//   - Запись в histogram http_request_duration_seconds
+//   - Запись в гистограмму http_request_duration_seconds
 //
 // Использование:
 //
@@ -289,7 +289,7 @@ func HTTPMiddleware(metrics *Metrics) func(http.Handler) http.Handler {
 			start := time.Now()
 
 			// Создаём span для этого HTTP запроса.
-			// Вложенные spans (handleCreatePayment, postgres query) станут его child spans.
+			// Вложенные вызовы, например handleCreatePayment, создают дочерние spans.
 			tracer := otel.Tracer("http-server")
 			ctx, span := tracer.Start(otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header)), r.Method,
 				trace.WithAttributes(
@@ -316,8 +316,8 @@ func HTTPMiddleware(metrics *Metrics) func(http.Handler) http.Handler {
 				attribute.Float64("http.duration_seconds", duration),
 			)
 
-			// Записываем latency с лейблами метода и статуса.
-			// В Grafana: histogram_quantile(0.99, rate(payment_processing_duration_seconds_bucket[1m]))
+			// Записываем длительность с метками HTTP-метода, шаблона маршрута и статуса.
+			// Пример для Grafana: histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[1m])) by (le))
 			metrics.HTTPDuration.Record(ctx, duration,
 				metric.WithAttributes(
 					attribute.String("http.method", r.Method),

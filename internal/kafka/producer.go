@@ -1,4 +1,4 @@
-// Idempotent Kafka Producer - первый уровень защиты от дубликатов.
+// Идемпотентный отправитель сообщений Kafka — защита от повторной доставки.
 //
 // ТЕОРИЯ:
 // Обычный producer при сбое сети может отправить одно сообщение ДВАЖДЫ:
@@ -17,7 +17,7 @@
 //
 // ВАЖНО: Это защищает только в рамках ОДНОЙ сессии producer'а.
 // Если producer перезапустился - он получит новый PID.
-// Для cross-session гарантий нужны транзакции (см. transactional_producer.go).
+// Транзакции защищают цепочку обработки внутри Kafka, но не удаляют произвольные повторные отправки.
 
 package kafka
 
@@ -37,7 +37,7 @@ import (
 	"payment-system/internal/domain"
 )
 
-// ProducerConfig - конфигурация Kafka producer.
+// ProducerConfig - конфигурация Отправитель сообщений Kafka.
 // Каждый параметр задокументирован - важно понимать зачем он нужен.
 type ProducerConfig struct {
 	// Brokers - список брокеров в формате "host:port,host:port"
@@ -46,7 +46,7 @@ type ProducerConfig struct {
 	// Topic - топик куда отправляем платежи
 	Topic string
 
-	// EnableIdempotence - ВКЛЮЧИТЬ ОБЯЗАТЕЛЬНО для exactly-once на уровне producer.
+	// EnableIdempotence включает защиту от внутренних повторов доставки отправителя.
 	// Автоматически устанавливает: acks=all, retries=MAX_INT, max.in.flight=5
 	EnableIdempotence bool
 
@@ -57,28 +57,28 @@ type ProducerConfig struct {
 	CompressionType string
 
 	// LingerMs - сколько миллисекунд ждать перед отправкой батча.
-	// 0 = отправлять немедленно (низкая latency, низкий throughput)
-	// 5-20 = балансируем latency и throughput
+	// 0 — отправлять немедленно: меньше задержка, но меньше пропускная способность.
+	// 5–20 мс — компромисс между задержкой и пропускной способностью.
 	LingerMs int
 
 	// BatchSize - максимальный размер батча в байтах
 	BatchSize int
 }
 
-// DefaultProducerConfig - рекомендуемая конфигурация для production.
+// DefaultProducerConfig - настройки отправителя для этого примера.
 func DefaultProducerConfig(brokers, topic string) ProducerConfig {
 	return ProducerConfig{
 		Brokers:           brokers,
 		Topic:             topic,
-		EnableIdempotence: true, // ОБЯЗАТЕЛЬНО для exactly-once
+		EnableIdempotence: true, // Защита от внутренних повторов доставки.
 		CompressionType:   "snappy",
 		LingerMs:          5,
-		BatchSize:         16384, // 16KB
+		BatchSize:         16384, // 16 КиБ
 	}
 }
 
 // Producer - обёртка над kafka.Producer с поддержкой:
-// - Idempotent writes
+// - Идемпотентная отправка сообщений
 // - Трейсинг через OpenTelemetry
 // - Структурированное логирование
 // - Метрики
@@ -88,7 +88,7 @@ type Producer struct {
 	logger   *zap.Logger
 }
 
-// NewProducer создаёт idempotent Kafka producer.
+// NewProducer создаёт idempotent Отправитель сообщений Kafka.
 //
 // Разбор конфигурации kafka.ConfigMap:
 //
@@ -109,7 +109,7 @@ type Producer struct {
 //	  acks=all (-1): от всех ISR (медленно, максимальные гарантии)
 //
 //	"retries" - количество повторных попыток при ошибке.
-//	  С idempotence safe делать MAX_INT - дубликатов не будет.
+//	  С включённой идемпотентностью внутренние повторы отправителя не создают дубликатов.
 //
 //	"max.in.flight.requests.per.connection" = 5
 //	  Максимум 5 незакоммиченных запросов одновременно.
@@ -122,7 +122,7 @@ type Producer struct {
 //	  Kafka накапливает сообщения и отправляет батчем - это эффективнее.
 //
 //	"delivery.timeout.ms" - максимальное время попытки доставки.
-//	  Если за это время не получили ACK - failure.
+//	  Если за это время не получили ACK, клиент сообщает об ошибке доставки.
 //
 //	"socket.keepalive.enable" - TCP keepalive для обнаружения упавших соединений.
 func NewProducer(cfg ProducerConfig, logger *zap.Logger) (*Producer, error) {
@@ -155,7 +155,7 @@ func NewProducer(cfg ProducerConfig, logger *zap.Logger) (*Producer, error) {
 	}
 
 	// Запускаем горутину для обработки событий доставки.
-	// Kafka producer асинхронный: Send() не блокирует.
+	// Отправитель сообщений Kafka асинхронный: Send() не блокирует.
 	// Результат доставки приходит через канал Events.
 	go producer.handleDeliveryReports()
 
@@ -171,11 +171,10 @@ func NewProducer(cfg ProducerConfig, logger *zap.Logger) (*Producer, error) {
 // PublishPaymentEvent публикует событие платежа в Kafka.
 //
 // КЛЮЧЕВОЕ РЕШЕНИЕ: Message Key = PaymentID
-// Kafka гарантирует, что все сообщения с одинаковым key попадают в одну partition.
-// Это означает:
-//   - Все события одного платежа (created, updated, completed) - в порядке
-//   - Consumer обрабатывает их последовательно
-//   - Нет race condition когда payment.completed обработается раньше payment.created
+// При неизменных числе партиций и алгоритме их выбора одинаковый ключ ведёт в одну партицию.
+// Внутри партиции Kafka сохраняет порядок записи сообщений. В этом примере
+// consumer обрабатывает их последовательно. Сам ключ не исправляет порядок,
+// если разные отправители изначально публикуют события в обратной последовательности.
 //
 // Если бы key был случайным - события могли бы оказаться в разных partitions
 // и прийти к consumer в произвольном порядке.
@@ -227,8 +226,8 @@ func (p *Producer) PublishPaymentEvent(ctx context.Context, event domain.Payment
 	}
 
 	// Produce() асинхронный - не блокирует.
-	// Результат придёт в канал Events (обрабатывается в handleDeliveryReports).
-	// Если канал p.producer.Events() переполнен - блокируется.
+	// Подтверждение этой отправки придёт в отдельный deliveryChan.
+	// Общие события отправителя читаются отдельно в handleDeliveryReports.
 	deliveryChan := make(chan kafka.Event, 1)
 
 	if err := p.producer.Produce(msg, deliveryChan); err != nil {
@@ -238,7 +237,7 @@ func (p *Producer) PublishPaymentEvent(ctx context.Context, event domain.Payment
 
 	// Ждём подтверждения доставки (синхронно в рамках этого вызова).
 	// Это даёт нам синхронный API при асинхронном producer.
-	// Trade-off: latency выше, но зато мы знаем результат немедленно.
+	// Ожидание увеличивает задержку, зато вызов возвращает подтверждённый результат доставки.
 	select {
 	case e := <-deliveryChan:
 		m := e.(*kafka.Message)
@@ -269,10 +268,10 @@ func (p *Producer) PublishPaymentEvent(ctx context.Context, event domain.Payment
 // handleDeliveryReports обрабатывает асинхронные события от producer.
 // Запускается в отдельной горутине при создании producer.
 //
-// Kafka producer использует внутреннюю очередь и batching.
+// Отправитель сообщений Kafka использует внутреннюю очередь и batching.
 // Events() канал получает:
-//   - *kafka.Message с Err = nil: успешная доставка
-//   - *kafka.Message с Err != nil: ошибка доставки
+//   - *kafka.Message с TopicPartition.Error == nil: успешная доставка.
+//   - *kafka.Message с TopicPartition.Error != nil: ошибка доставки.
 //   - *kafka.Stats: статистика (если настроено statistics.interval.ms)
 func (p *Producer) handleDeliveryReports() {
 	for e := range p.producer.Events() {
@@ -287,7 +286,7 @@ func (p *Producer) handleDeliveryReports() {
 			}
 
 		case kafka.Error:
-			// Глобальные ошибки producer (потеря соединения с брокером, etc.)
+			// Общие ошибки отправителя, например потеря соединения с брокером.
 			p.logger.Error("kafka producer error",
 				zap.Int("code", int(ev.Code())),
 				zap.Error(ev),
@@ -312,8 +311,7 @@ func (p *Producer) Flush(timeoutMs int) {
 	}
 }
 
-// Close освобождает ресурсы producer.
-// Сначала всегда вызывай Flush!
+// Close дожидается отправки накопленных сообщений через Flush и освобождает ресурсы отправителя.
 func (p *Producer) Close() {
 	p.Flush(30000) // 30 секунд на flush
 	p.producer.Close()

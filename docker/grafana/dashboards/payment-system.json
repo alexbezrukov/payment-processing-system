@@ -1,7 +1,7 @@
 {
   "uid": "payment-system-main",
-  "title": "Payment System — Exactly-Once",
-  "description": "Полный мониторинг платёжной системы: throughput, latency, exactly-once метрики, Kafka lag",
+  "title": "Платежи — идемпотентная обработка",
+  "description": "Скорость обработки платежей, длительность операций, HTTP-повторы и отставание Kafka.",
   "tags": ["payments", "kafka", "exactly-once"],
   "timezone": "browser",
   "refresh": "5s",
@@ -28,7 +28,7 @@
 
     {
       "id": 1,
-      "title": "💳  Payments Created / sec",
+      "title": "💳  Созданные платежи / с",
       "type": "stat",
       "gridPos": { "x": 0, "y": 0, "w": 4, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -56,13 +56,13 @@
       },
       "targets": [{
         "expr": "sum(rate(payments_created_total[1m]))",
-        "legendFormat": "req/s"
+        "legendFormat": "запросов/с"
       }]
     },
 
     {
       "id": 2,
-      "title": "✅  Payments Completed / sec",
+      "title": "✅  Успешные платежи / с",
       "type": "stat",
       "gridPos": { "x": 4, "y": 0, "w": 4, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -86,13 +86,13 @@
       },
       "targets": [{
         "expr": "sum(rate(payments_processed_total[1m]))",
-        "legendFormat": "completed/s"
+        "legendFormat": "успешных/с"
       }]
     },
 
     {
       "id": 3,
-      "title": "❌  Payments Failed / sec",
+      "title": "❌  Отклонённые платежи / с",
       "type": "stat",
       "gridPos": { "x": 8, "y": 0, "w": 4, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -118,14 +118,14 @@
       },
       "targets": [{
         "expr": "sum(rate(payments_failed_total[1m]))",
-        "legendFormat": "failed/s"
+        "legendFormat": "отказов/с"
       }]
     },
 
     {
       "id": 4,
-      "title": "🛡  Duplicates Blocked / sec",
-      "description": "Количество заблокированных дубликатов — exactly-once в действии. Норма: ненулевое при нагрузке.",
+      "title": "🛡  Распознанные повторы / с",
+      "description": "Число HTTP-повторов, вернувших исходный ответ без создания нового платежа. Эта метрика не доказывает отсутствие повторного списания у шлюза.",
       "type": "stat",
       "gridPos": { "x": 12, "y": 0, "w": 4, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -149,14 +149,14 @@
       },
       "targets": [{
         "expr": "sum(rate(payments_duplicates_blocked_total[1m]))",
-        "legendFormat": "blocked/s"
+        "legendFormat": "повторов/с"
       }]
     },
 
     {
       "id": 5,
-      "title": "⏱  Kafka Consumer Lag (external metric required)",
-      "description": "Отставание consumer от последнего сообщения. Алерт если > 1000.",
+      "title": "⏱  Отставание Kafka: нужен внешний экспортёр",
+      "description": "Метрика kafka_consumer_lag требует отдельного экспортёра. Отсутствие данных не означает нулевое отставание.",
       "type": "stat",
       "gridPos": { "x": 16, "y": 0, "w": 4, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -181,14 +181,14 @@
       },
       "targets": [{
         "expr": "sum(kafka_consumer_lag)",
-        "legendFormat": "lag"
+        "legendFormat": "отставание"
       }]
     },
 
     {
       "id": 6,
-      "title": "🔄  Pending Payments (external metric required)",
-      "description": "Текущее количество платежей в статусе pending. Должно стремиться к 0.",
+      "title": "🔄  Ожидающие платежи: нужен внешний экспортёр",
+      "description": "Метрика payments_pending_count требует отдельного источника данных. Приложение её не экспортирует.",
       "type": "stat",
       "gridPos": { "x": 20, "y": 0, "w": 4, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -213,14 +213,14 @@
       },
       "targets": [{
         "expr": "payments_pending_count",
-        "legendFormat": "pending"
+        "legendFormat": "ожидают"
       }]
     },
 
     {
       "id": 10,
-      "title": "📈  Payment Throughput",
-      "description": "created = поступило, completed = обработано, failed = отклонено",
+      "title": "📈  Скорость обработки платежей",
+      "description": "Создано — новые платежи; успешно — завершённые операции; отклонено — подтверждённые отказы.",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -238,34 +238,34 @@
           }
         },
         "overrides": [
-          { "matcher": { "id": "byName", "options": "failed/s" },
+          { "matcher": { "id": "byName", "options": "отказов/с" },
             "properties": [{ "id": "color", "value": { "fixedColor": "red", "mode": "fixed" } }] },
-          { "matcher": { "id": "byName", "options": "completed/s" },
+          { "matcher": { "id": "byName", "options": "успешных/с" },
             "properties": [{ "id": "color", "value": { "fixedColor": "green", "mode": "fixed" } }] },
-          { "matcher": { "id": "byName", "options": "created/s" },
+          { "matcher": { "id": "byName", "options": "созданных/с" },
             "properties": [{ "id": "color", "value": { "fixedColor": "blue", "mode": "fixed" } }] }
         ]
       },
       "targets": [
         {
           "expr": "sum(rate(payments_created_total[1m]))",
-          "legendFormat": "created/s"
+          "legendFormat": "созданных/с"
         },
         {
           "expr": "sum(rate(payments_processed_total[1m]))",
-          "legendFormat": "completed/s"
+          "legendFormat": "успешных/с"
         },
         {
           "expr": "sum(rate(payments_failed_total[1m]))",
-          "legendFormat": "failed/s"
+          "legendFormat": "отказов/с"
         }
       ]
     },
 
     {
       "id": 11,
-      "title": "⏱  Processing Latency (p50 / p95 / p99)",
-      "description": "End-to-end latency от получения HTTP запроса до записи в БД. p99 должен быть < 500ms.",
+      "title": "⏱  Длительность обработки: p50 / p95 / p99",
+      "description": "Длительность попыток processor, сохранивших окончательный результат. Ожидание в outbox и Kafka не входит; HTTP-запросы учитываются отдельно.",
       "type": "timeseries",
       "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -305,8 +305,8 @@
 
     {
       "id": 20,
-      "title": "🔁  Kafka Consumer Lag по партициям (external metric required)",
-      "description": "Lag каждой партиции. Равномерный lag = равномерная нагрузка. Большой lag одной партиции = проблема.",
+      "title": "🔁  Отставание по партициям: нужен внешний экспортёр",
+      "description": "Отставание по партициям Kafka. Нужен отдельный экспортёр kafka_consumer_lag; большой разрыв между партициями требует разбора нагрузки и скорости обработки.",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 12, "w": 12, "h": 7 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -331,14 +331,14 @@
       },
       "targets": [{
         "expr": "kafka_consumer_lag",
-        "legendFormat": "partition {{partition}}"
+        "legendFormat": "партиция {{partition}}"
       }]
     },
 
     {
       "id": 21,
-      "title": "🛡  HTTP retry / payment failure ratios",
-      "description": "Diagnostic ratios, not proof of exactly-once. Counters can miss results during crashes.",
+      "title": "🛡  Доля HTTP-повторов и отказов платежей",
+      "description": "Диагностические отношения счётчиков, а не доказательство exactly-once. При сбое запись результата в метрику может потеряться.",
       "type": "timeseries",
       "gridPos": { "x": 12, "y": 12, "w": 12, "h": 7 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -357,19 +357,19 @@
       "targets": [
         {
           "expr": "sum(rate(payments_duplicates_blocked_total[5m])) / (sum(rate(payments_created_total[5m])) + sum(rate(payments_duplicates_blocked_total[5m])))",
-          "legendFormat": "duplicate rate"
+          "legendFormat": "доля повторов"
         },
         {
           "expr": "sum(rate(payments_failed_total[5m])) / (sum(rate(payments_processed_total[5m])) + sum(rate(payments_failed_total[5m])))",
-          "legendFormat": "failure rate"
+          "legendFormat": "доля отказов"
         }
       ]
     },
 
     {
       "id": 30,
-      "title": "📊  Latency Heatmap",
-      "description": "Тепловая карта распределения latency. Тёмные строки = редкие значения. Идеал: полоса на 10-50ms.",
+      "title": "📊  Карта распределения длительности обработки",
+      "description": "Распределение длительности завершившихся попыток обработки. Сравнивайте диапазоны времени и частоту наблюдений; универсального идеального значения здесь нет.",
       "type": "heatmap",
       "gridPos": { "x": 0, "y": 19, "w": 24, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -421,17 +421,17 @@
         { "id": "merge", "options": {} },
         { "id": "organize", "options": {
           "renameByName": {
-            "Value #A": "Created",
-            "Value #B": "Completed",
-            "Value #C": "Failed"
+            "Value #A": "Создано",
+            "Value #B": "Успешно",
+            "Value #C": "Отклонено"
           }
         }}
       ],
       "targets": [
-        { "expr": "sum(payments_created_total)", "legendFormat": "Created", "instant": true },
-        { "expr": "sum(payments_processed_total)", "legendFormat": "Completed", "instant": true },
-        { "expr": "sum(payments_failed_total)", "legendFormat": "Failed", "instant": true },
-        { "expr": "sum(payments_duplicates_blocked_total)", "legendFormat": "Duplicates Blocked", "instant": true }
+        { "expr": "sum(payments_created_total)", "legendFormat": "Создано", "instant": true },
+        { "expr": "sum(payments_processed_total)", "legendFormat": "Успешно", "instant": true },
+        { "expr": "sum(payments_failed_total)", "legendFormat": "Отклонено", "instant": true },
+        { "expr": "sum(payments_duplicates_blocked_total)", "legendFormat": "Распознано повторов", "instant": true }
       ]
     }
 

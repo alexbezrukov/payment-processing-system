@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# HTTP idempotency smoke checks; these do not prove gateway or crash-recovery guarantees.
+# Базовые проверки HTTP-идемпотентности; они не доказывают гарантии шлюза и восстановления после сбоев.
 # Запускай после docker compose up.
 
 set -euo pipefail
@@ -35,7 +35,7 @@ test_basic_payment() {
         -H "Idempotency-Key: $KEY" \
         -d '{
             "amount": 10000,
-            "currency": "USD",
+            "currency": "RUB",
             "source": "card_visa_4242",
             "destination": "merchant_coffee_shop",
             "metadata": {"order_id": "order_001", "test": "true"}
@@ -71,7 +71,7 @@ test_idempotency() {
         RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "$API_URL/payments" \
             -H "Content-Type: application/json" \
             -H "Idempotency-Key: $KEY" \
-            -d '{"amount": 5000, "currency": "USD", "source": "card_1", "destination": "merchant_1"}')
+            -d '{"amount": 5000, "currency": "RUB", "source": "card_1", "destination": "merchant_1"}')
 
         local HTTP_CODE
         HTTP_CODE=$(echo "$RESPONSE" | tail -1)
@@ -129,7 +129,7 @@ test_concurrent_idempotency() {
              -X POST "$API_URL/payments" \
              -H "Content-Type: application/json" \
              -H "Idempotency-Key: $KEY" \
-             -d '{"amount": 2500, "currency": "USD", "source": "card_2", "destination": "merchant_2"}' \
+             -d '{"amount": 2500, "currency": "RUB", "source": "card_2", "destination": "merchant_2"}' \
              > "$capture_dir/code_$i.txt") &
     done
 
@@ -146,7 +146,7 @@ test_concurrent_idempotency() {
         case "$CODE" in
             201) CREATED_COUNT=$((CREATED_COUNT + 1)) ;;
             200) CACHED_COUNT=$((CACHED_COUNT + 1)) ;;
-            409) ERROR_COUNT=$((ERROR_COUNT + 1)) ;; # Same payload must replay successfully
+            409) ERROR_COUNT=$((ERROR_COUNT + 1)) ;; # Одинаковые данные должны успешно возвращать исходный ответ.
             *)   ERROR_COUNT=$((ERROR_COUNT + 1)) ;;
         esac
     done
@@ -178,21 +178,21 @@ test_validation() {
     local CODE
     CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$API_URL/payments" \
         -H "Content-Type: application/json" \
-        -d '{"amount": 1000, "currency": "USD", "source": "a", "destination": "b"}')
+        -d '{"amount": 1000, "currency": "RUB", "source": "a", "destination": "b"}')
     [ "$CODE" = "400" ] && log_success "Без Idempotency-Key: 400 ✓" || log_error "Ожидали 400, получили $CODE"
 
     # Отрицательная сумма
     CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$API_URL/payments" \
         -H "Content-Type: application/json" \
         -H "Idempotency-Key: $(uuidgen)" \
-        -d '{"amount": -100, "currency": "USD", "source": "a", "destination": "b"}')
+        -d '{"amount": -100, "currency": "RUB", "source": "a", "destination": "b"}')
     [ "$CODE" = "400" ] && log_success "Отрицательная сумма: 400 ✓" || log_error "Ожидали 400, получили $CODE"
 
-    # source == destination
+    # Источник совпадает с получателем: source == destination.
     CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$API_URL/payments" \
         -H "Content-Type: application/json" \
         -H "Idempotency-Key: $(uuidgen)" \
-        -d '{"amount": 100, "currency": "USD", "source": "same", "destination": "same"}')
+        -d '{"amount": 100, "currency": "RUB", "source": "same", "destination": "same"}')
     [ "$CODE" = "400" ] && log_success "source == destination: 400 ✓" || log_error "Ожидали 400, получили $CODE"
 }
 
@@ -206,7 +206,7 @@ test_show_stats() {
 SELECT
     currency, status,
     COUNT(*) as count,
-    SUM(amount) / 100.0 as total,
+    SUM(amount) / 100.0 as total_rub,
     AVG(EXTRACT(EPOCH FROM (processed_at - created_at))) as avg_processing_sec
 FROM payments
 GROUP BY currency, status
@@ -222,7 +222,7 @@ ORDER BY partition;
 }
 
 # ============================================================
-# MAIN
+# ЗАПУСК ПРОВЕРОК
 # ============================================================
 main() {
     echo ""

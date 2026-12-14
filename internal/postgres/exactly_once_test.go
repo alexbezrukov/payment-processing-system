@@ -55,7 +55,7 @@ func TestIdempotencyKey_PreventsDuplication(t *testing.T) {
 			payment := domain.NewPayment(domain.CreatePaymentRequest{
 				IdempotencyKey: key,
 				Amount:         domain.Amount(1000 + idx),
-				Currency:       domain.CurrencyUSD,
+				Currency:       domain.CurrencyRUB,
 				Source:         fmt.Sprintf("card_%d", idx),
 				Destination:    "merchant_test",
 			})
@@ -116,7 +116,7 @@ func TestKafkaOffset_ExactlyOnce(t *testing.T) {
 		ID:             uuid.New(),
 		IdempotencyKey: uuid.New().String(),
 		Amount:         5000,
-		Currency:       domain.CurrencyUSD,
+		Currency:       domain.CurrencyRUB,
 		Source:         "card_test",
 		Destination:    "merchant_test",
 		Status:         domain.StatusPending,
@@ -128,7 +128,7 @@ func TestKafkaOffset_ExactlyOnce(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	// The API creates the payment before the processor sees its event.
+	// API создаёт платёж до того, как processor получает событие.
 	if err := repo.InsertPaymentWithOutbox(ctx, payment, domain.PaymentEvent{
 		EventID: uuid.New(), EventType: domain.EventPaymentCreated,
 		EventTime: time.Now().UTC(), Version: 1, Payment: payment,
@@ -140,7 +140,7 @@ func TestKafkaOffset_ExactlyOnce(t *testing.T) {
 	}
 	payment.Status = domain.StatusCompleted
 
-	// The FINAL result and offset commit together.
+	// Окончательный результат и offset сохраняются одной транзакцией.
 	if err := repo.ProcessPaymentWithOffset(ctx, payment); err != nil {
 		t.Fatalf("first processing: %v", err)
 	}
@@ -189,7 +189,7 @@ func TestOutbox_AtomicPaymentAndEvent(t *testing.T) {
 	payment := domain.NewPayment(domain.CreatePaymentRequest{
 		IdempotencyKey: key,
 		Amount:         7500,
-		Currency:       domain.CurrencyUSD,
+		Currency:       domain.CurrencyRUB,
 		Source:         "card_outbox_test",
 		Destination:    "merchant_outbox",
 	})
@@ -206,7 +206,7 @@ func TestOutbox_AtomicPaymentAndEvent(t *testing.T) {
 		t.Fatalf("InsertPaymentWithOutbox: %v", err)
 	}
 
-	// Проверяем payment
+	// Проверяем запись платежа
 	var pCount int
 	if err := repo.DB().QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM payments WHERE idempotency_key = $1", key,
@@ -217,7 +217,7 @@ func TestOutbox_AtomicPaymentAndEvent(t *testing.T) {
 		t.Errorf("expected 1 payment, got %d", pCount)
 	}
 
-	// Проверяем outbox event
+	// Проверяем событие outbox
 	var oCount int
 	if err := repo.DB().QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM outbox_events WHERE aggregate_id = $1", payment.ID,
@@ -241,7 +241,7 @@ func TestUpdatePaymentStatus_CAS(t *testing.T) {
 	payment := domain.NewPayment(domain.CreatePaymentRequest{
 		IdempotencyKey: uuid.New().String(),
 		Amount:         3000,
-		Currency:       domain.CurrencyUSD,
+		Currency:       domain.CurrencyRUB,
 		Source:         "card_cas",
 		Destination:    "merchant_cas",
 	})
@@ -304,7 +304,7 @@ func BenchmarkIdempotencyCheck(b *testing.B) {
 		p := domain.NewPayment(domain.CreatePaymentRequest{
 			IdempotencyKey: key,
 			Amount:         1000,
-			Currency:       domain.CurrencyUSD,
+			Currency:       domain.CurrencyRUB,
 			Source:         fmt.Sprintf("card_%d", i),
 			Destination:    "merchant",
 		})

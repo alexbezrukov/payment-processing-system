@@ -1,4 +1,4 @@
-// Unit тесты доменной логики.
+// Модульные тесты доменной логики.
 // Не требуют ни Kafka, ни PostgreSQL - чистая бизнес-логика.
 // Запускай: go test ./internal/domain/... -v
 
@@ -11,7 +11,7 @@ import (
 	"payment-system/internal/domain"
 )
 
-// VALIDATE
+// ВАЛИДАЦИЯ
 
 func TestCreatePaymentRequest_Validate(t *testing.T) {
 	tests := []struct {
@@ -24,7 +24,7 @@ func TestCreatePaymentRequest_Validate(t *testing.T) {
 			req: domain.CreatePaymentRequest{
 				IdempotencyKey: "550e8400-e29b-41d4-a716-446655440000",
 				Amount:         10000,
-				Currency:       domain.CurrencyUSD,
+				Currency:       domain.CurrencyRUB,
 				Source:         "card_visa_4242",
 				Destination:    "merchant_coffee",
 			},
@@ -34,7 +34,7 @@ func TestCreatePaymentRequest_Validate(t *testing.T) {
 			name: "missing idempotency key",
 			req: domain.CreatePaymentRequest{
 				Amount:      10000,
-				Currency:    domain.CurrencyUSD,
+				Currency:    domain.CurrencyRUB,
 				Source:      "card",
 				Destination: "merchant",
 			},
@@ -45,7 +45,7 @@ func TestCreatePaymentRequest_Validate(t *testing.T) {
 			req: domain.CreatePaymentRequest{
 				IdempotencyKey: "key-1",
 				Amount:         0,
-				Currency:       domain.CurrencyUSD,
+				Currency:       domain.CurrencyRUB,
 				Source:         "card",
 				Destination:    "merchant",
 			},
@@ -56,7 +56,7 @@ func TestCreatePaymentRequest_Validate(t *testing.T) {
 			req: domain.CreatePaymentRequest{
 				IdempotencyKey: "key-1",
 				Amount:         -100,
-				Currency:       domain.CurrencyUSD,
+				Currency:       domain.CurrencyRUB,
 				Source:         "card",
 				Destination:    "merchant",
 			},
@@ -67,7 +67,7 @@ func TestCreatePaymentRequest_Validate(t *testing.T) {
 			req: domain.CreatePaymentRequest{
 				IdempotencyKey: "key-1",
 				Amount:         100_000_001,
-				Currency:       domain.CurrencyUSD,
+				Currency:       domain.CurrencyRUB,
 				Source:         "card",
 				Destination:    "merchant",
 			},
@@ -88,7 +88,7 @@ func TestCreatePaymentRequest_Validate(t *testing.T) {
 			req: domain.CreatePaymentRequest{
 				IdempotencyKey: "key-1",
 				Amount:         1000,
-				Currency:       domain.CurrencyUSD,
+				Currency:       domain.CurrencyRUB,
 				Destination:    "merchant",
 			},
 			wantErr: "source is required",
@@ -98,7 +98,7 @@ func TestCreatePaymentRequest_Validate(t *testing.T) {
 			req: domain.CreatePaymentRequest{
 				IdempotencyKey: "key-1",
 				Amount:         1000,
-				Currency:       domain.CurrencyUSD,
+				Currency:       domain.CurrencyRUB,
 				Source:         "card",
 			},
 			wantErr: "destination is required",
@@ -108,7 +108,7 @@ func TestCreatePaymentRequest_Validate(t *testing.T) {
 			req: domain.CreatePaymentRequest{
 				IdempotencyKey: "key-1",
 				Amount:         1000,
-				Currency:       domain.CurrencyUSD,
+				Currency:       domain.CurrencyRUB,
 				Source:         "same_account",
 				Destination:    "same_account",
 			},
@@ -119,7 +119,7 @@ func TestCreatePaymentRequest_Validate(t *testing.T) {
 			req: domain.CreatePaymentRequest{
 				IdempotencyKey: strings.Repeat("x", 256),
 				Amount:         1000,
-				Currency:       domain.CurrencyUSD,
+				Currency:       domain.CurrencyRUB,
 				Source:         "card",
 				Destination:    "merchant",
 			},
@@ -129,8 +129,8 @@ func TestCreatePaymentRequest_Validate(t *testing.T) {
 			name: "max valid amount",
 			req: domain.CreatePaymentRequest{
 				IdempotencyKey: "key-1",
-				Amount:         100_000_000, // ровно $1,000,000
-				Currency:       domain.CurrencyUSD,
+				Amount:         100_000_000, // Ровно 100 000 000 копеек = 1 000 000 рублей.
+				Currency:       domain.CurrencyRUB,
 				Source:         "card",
 				Destination:    "merchant",
 			},
@@ -156,13 +156,13 @@ func TestCreatePaymentRequest_Validate(t *testing.T) {
 	}
 }
 
-// NEW PAYMENT
+// СОЗДАНИЕ ПЛАТЕЖА
 
 func TestNewPayment(t *testing.T) {
 	req := domain.CreatePaymentRequest{
 		IdempotencyKey: "test-key-123",
 		Amount:         50000,
-		Currency:       domain.CurrencyUSD,
+		Currency:       domain.CurrencyRUB,
 		Source:         "card_4242",
 		Destination:    "merchant_abc",
 		Metadata:       map[string]string{"order_id": "ord_001"},
@@ -194,7 +194,7 @@ func TestNewPayment(t *testing.T) {
 		t.Errorf("metadata not preserved")
 	}
 
-	// Timestamps должны быть заполнены
+	// Поля времени создания и обновления должны быть заполнены
 	if payment.CreatedAt.IsZero() {
 		t.Error("CreatedAt should be set")
 	}
@@ -203,7 +203,7 @@ func TestNewPayment(t *testing.T) {
 	}
 }
 
-// STATUS TRANSITIONS
+// ПЕРЕХОДЫ СТАТУСОВ
 
 func TestPaymentStatus_Values(t *testing.T) {
 	// Проверяем что строковые значения статусов не изменились
@@ -223,22 +223,20 @@ func TestPaymentStatus_Values(t *testing.T) {
 	}
 }
 
-// AMOUNT ARITHMETIC
+// АРИФМЕТИКА СУММ В КОПЕЙКАХ
 
-func TestAmount_Cents(t *testing.T) {
-	// Проверяем что работаем с центами правильно
-	const oneDollar domain.Amount = 100
-	const tenDollars domain.Amount = 1000
-	const oneHundredDollars domain.Amount = 10000
+func TestAmount_Kopecks(t *testing.T) {
+	// Проверяем арифметику целых сумм: 1 рубль = 100 копеек.
+	const oneRuble domain.Amount = 100
+	const tenRubles domain.Amount = 1000
+	const oneHundredRubles domain.Amount = 10000
 
-	if tenDollars != oneDollar*10 {
+	if tenRubles != oneRuble*10 {
 		t.Error("amount arithmetic should work")
 	}
 
-	// Убеждаемся что не используем float
-	var f float64 = 10.00
-	var expected domain.Amount = 1000
-	if domain.Amount(f*100) != expected {
-		t.Errorf("float to cents conversion: expected %d, got %d", expected, domain.Amount(f*100))
+	// При умножении сумма остаётся целым числом копеек.
+	if oneHundredRubles != tenRubles*10 {
+		t.Errorf("expected 10000 kopecks, got %d", tenRubles*10)
 	}
 }

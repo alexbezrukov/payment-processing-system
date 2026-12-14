@@ -1,11 +1,11 @@
-// Transactional Kafka Producer - второй уровень защиты, самый сложный.
+// Транзакционный отправитель Kafka — пример атомарной публикации сообщений и подтверждения offsets.
 //
-// This is a separate Kafka-only read/process/write example. The payment API
-// and processor do not instantiate this producer. Kafka transactions atomically
-// publish output records and commit input offsets; they do not enlist PostgreSQL
-// or an external gateway. Do not put an unprotected debit inside fn.
-// A transactional.id must be stable for a logical worker across restarts and
-// unique among active workers so a replacement fences an old producer.
+// Это отдельный пример цепочки «чтение — обработка — запись» внутри Kafka. API
+// и обработчик платежей этот producer не создают. Транзакции Kafka атомарно
+// публикуют выходные сообщения и подтверждают входные offsets, но не включают PostgreSQL
+// или внешний шлюз. Внутри fn нельзя выполнять списание без отдельной защиты от повторов.
+// Параметр transactional.id должен сохраняться у логического обработчика после перезапуска
+// и различаться у одновременно работающих обработчиков: новая копия блокирует устаревшую.
 
 package kafka
 
@@ -32,12 +32,12 @@ type TransactionalProducerConfig struct {
 	// ВАЖНО: должен быть уникальным среди всех запущенных instances!
 	// Типичный паттерн: "processor-{partition}-{hostname}" или "processor-{pod_name}"
 	// Если два экземпляра используют один TransactionalID - один станет "zombie"
-	// и его транзакции будут автоматически aborted.
+	// а его незавершённая транзакция будет отменена.
 	TransactionalID string
 
 	// TransactionTimeoutMs - если транзакция не закрыта за это время,
-	// брокер автоматически abort'ит её.
-	// Must cover transaction work, stay within the broker limit, and allow timely consumer polling.
+	// брокер автоматически отменяет её.
+	// Таймаут должен покрывать работу транзакции, укладываться в лимит брокера и не мешать своевременному Poll.
 	TransactionTimeoutMs int
 }
 
@@ -58,7 +58,7 @@ type TransactionalProducer struct {
 //	  Kafka зарегистрирует нас как транзакционного producer.
 //
 //	"transaction.timeout.ms" - таймаут транзакции на стороне брокера.
-//	  Если не закрыли транзакцию за это время - брокер abort'ит.
+//	  Если не закрыли транзакцию за это время - брокер отменяет транзакцию.
 //
 //	С transactional.id автоматически включается enable.idempotence=true.
 //	Это даёт оба уровня защиты: idempotence + transactions.
@@ -87,7 +87,7 @@ func NewTransactionalProducer(cfg TransactionalProducerConfig, logger *zap.Logge
 	// ОБЯЗАТЕЛЬНЫЙ ШАГ: инициализация транзакций.
 	// Регистрирует producer у transaction coordinator брокера.
 	// Если предыдущий producer с таким TransactionalID упал в середине транзакции,
-	// брокер abort'ит старую транзакцию (zombie fencing).
+	// брокер отменяет старую транзакцию и блокирует устаревший экземпляр (zombie fencing).
 	initCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := p.InitTransactions(initCtx); err != nil {
@@ -117,7 +117,7 @@ func NewTransactionalProducer(cfg TransactionalProducerConfig, logger *zap.Logge
 // fn получает *TransactionContext для produce сообщений.
 //
 // Порядок операций:
-//  1. BeginTransaction
+//  1. Начинаем транзакцию вызовом BeginTransaction.
 //  2. Вызываем fn (produce сообщения, получаем offset для коммита)
 //  3. CommitTransaction (атомарно коммитит produce + offset)
 //  4. Если fn вернул ошибку - AbortTransaction
@@ -140,7 +140,7 @@ func (tp *TransactionalProducer) ExecuteTransaction(
 	committed := false
 	defer func() {
 		if !committed {
-			// Cleanup must still work when the caller's context has expired.
+			// Откат должен выполняться даже после истечения контекста вызывающего кода.
 			abortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			if err := tp.producer.AbortTransaction(abortCtx); err != nil {
@@ -166,7 +166,7 @@ func (tp *TransactionalProducer) ExecuteTransaction(
 		if !ok || !kerr.IsRetriable() || kerr.TxnRequiresAbort() {
 			return fmt.Errorf("commit transaction: %w", err)
 		}
-		// Retry COMMIT on the same transaction, never rerun fn here.
+		// Повторяем COMMIT той же транзакции, не вызывая fn заново.
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -181,7 +181,7 @@ func (tp *TransactionalProducer) Close() {
 	tp.producer.Close()
 }
 
-// TRANSACTION CONTEXT
+// КОНТЕКСТ ТРАНЗАКЦИИ
 
 // TransactionContext - контекст открытой транзакции.
 // Передаётся в fn для produce сообщений и коммита офсетов.
@@ -248,8 +248,8 @@ func (tc *TransactionContext) ProduceEvent(event domain.PaymentEvent) error {
 // SendOffsetsToTransaction() который записывает offset в транзакционный лог.
 // Consumer coordinator обновит committed offset только после CommitTransaction.
 //
-// offsets - map от TopicPartition к следующему offset для чтения (текущий + 1)
-// consumerGroupID - group.id нашего consumer
+// offsets — список партиций со следующей позицией чтения: текущий offset + 1.
+// consumerGroupMetadata — метаданные группы получателя, передающего свои offsets.
 func (tc *TransactionContext) CommitConsumerOffsets(
 	ctx context.Context,
 	offsets []kafka.TopicPartition,

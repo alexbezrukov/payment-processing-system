@@ -1,16 +1,16 @@
 // Централизованная конфигурация.
 //
 // Принцип: 12-Factor App (https://12factor.net/config)
-// Конфигурация живёт в environment variables, не в файлах.
+// Конфигурация живёт в переменных окружения, не в файлах.
 // Это позволяет менять настройки без пересборки образа.
 //
 // Иерархия приоритетов:
-//   1. Environment variables (наивысший)
-//   2. A .env file ONLY if sourced by the shell (the application does not load it).
+//   1. Переменные окружения (наивысший приоритет)
+//   2. Файл .env — только после загрузки в оболочке; приложение само его не читает.
 //   3. Значения по умолчанию (наименьший)
 //
-// В production: переменные из Kubernetes Secrets / AWS SSM Parameter Store.
-// Никогда не коммить .env файл с реальными credentials!
+// В рабочей среде: переменные из Kubernetes Secrets / AWS SSM Parameter Store.
+// Никогда не коммить .env файл с настоящими учётными данными!
 
 package config
 
@@ -35,7 +35,7 @@ type Config struct {
 type ServiceConfig struct {
 	Name        string // "payment-api" или "payment-processor"
 	Version     string // семантическая версия: "1.2.3"
-	Environment string // "production", "staging", "development"
+	Environment string // Среда: "production", "staging" или "development".
 }
 
 // HTTPConfig - конфигурация HTTP сервера.
@@ -58,41 +58,41 @@ type KafkaConfig struct {
 	// DLQTopic - Dead Letter Queue для необработанных сообщений
 	DLQTopic string
 
-	// ConsumerGroupID - для processor сервиса
-	// ВАЖНО: менять только при breaking change в логике обработки!
+	// ConsumerGroupID — группа получателей для обработчика платежей.
+	// ВАЖНО: менять осознанно: смена группы может вызвать повторное чтение истории.
 	// Если сменил group.id - consumer начнёт читать с offset=earliest
 	// и обработает все исторические сообщения заново.
 	ConsumerGroupID string
 
-	// Producer настройки
+	// Настройки отправителя
 	EnableIdempotence      bool
 	ProducerLingerMs       int
 	ProducerBatchSizeBytes int
 
-	// Consumer настройки
+	// Настройки получателя
 	MaxPollIntervalMs int
 	SessionTimeoutMs  int
 }
 
 // PostgresConfig - конфигурация PostgreSQL.
 type PostgresConfig struct {
-	// DSN - полный connection string
+	// DSN — строка подключения к базе данных.
 	// Формат: "postgres://user:password@host:5432/dbname?sslmode=require"
-	// В production: sslmode=require (не disable!)
+	// В рабочей среде: sslmode=require (не disable!)
 	DSN string
 
-	// Pool настройки
+	// Настройки пула соединений
 	MaxOpenConns    int
 	MaxIdleConns    int
 	ConnMaxLifetime time.Duration
 	ConnMaxIdleTime time.Duration
 
-	// Outbox настройки
+	// Настройки публикации из outbox
 	OutboxPollInterval time.Duration
 	OutboxBatchSize    int
 }
 
-// TelemetryConfig - конфигурация observability.
+// TelemetryConfig — настройки трассировки и метрик.
 type TelemetryConfig struct {
 	MetricsPort    string
 	ServiceName    string
@@ -159,7 +159,7 @@ func LoadProcessorConfig() (*Config, error) {
 			Topic:    getEnv("KAFKA_TOPIC", "payments"),
 			DLQTopic: getEnv("KAFKA_DLQ_TOPIC", "payments.dlq"),
 
-			// Consumer Group ID - ВАЖНО: версионируй при breaking changes
+			// Consumer Group ID — идентификатор группы; его смена может вызвать повторное чтение истории.
 			// "payment-processor-v1"-> "payment-processor-v2" при смене логики
 			ConsumerGroupID: getEnv("KAFKA_CONSUMER_GROUP_ID", "payment-processor-v1"),
 
@@ -212,8 +212,8 @@ func getEnv(key, defaultValue string) string {
 	return defaultValue
 }
 
-// getRequiredEnv падает с ошибкой если переменная не задана.
-// Используй для критических переменных (DATABASE_URL, etc.).
+// getRequiredEnv возвращает значение переменной или пустую строку; наличие проверяет validate.
+// Используется для обязательных переменных, например DATABASE_URL.
 func getRequiredEnv(key string) string {
 	v := os.Getenv(key)
 	if v == "" {
